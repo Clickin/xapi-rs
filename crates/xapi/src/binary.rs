@@ -53,19 +53,26 @@ impl<'a> Reader<'a> {
         }
         Ok(n)
     }
-    fn string(&mut self) -> Result<String> {
+    fn string(&mut self) -> Result<&'a str> {
         let n = self.u16()? as usize;
-        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| malformed("invalid binary string"))
+        std::str::from_utf8(self.take(n)?).map_err(|_| malformed("invalid binary string"))
     }
 }
 
-pub fn decode_raw<R: Read>(mut input: R, limits: Limits, _strict: bool) -> Result<RawDocument> {
+pub fn decode_raw<R: Read>(input: R, limits: Limits, _strict: bool) -> Result<RawDocument> {
     let mut b = Vec::new();
-    input.read_to_end(&mut b).map_err(Error::from)?;
+    input
+        .take(limits.max_document_bytes.min(MAX as u64) + 1)
+        .read_to_end(&mut b)
+        .map_err(Error::from)?;
+    decode_slice(&b, limits)
+}
+
+pub(crate) fn decode_slice(b: &[u8], limits: Limits) -> Result<RawDocument> {
     if b.len() as u64 > limits.max_document_bytes || b.len() > MAX {
         return Err(Error::from(DecodeError::Limit("max_document_bytes")));
     }
-    let mut r = Reader::new(&b);
+    let mut r = Reader::new(b);
     let first = r.u16()?;
     if first != VARIABLE && first != DATASET {
         return Err(malformed("invalid PlatformBinary mark"));
@@ -93,7 +100,7 @@ fn read_variables(r: &mut Reader<'_>, out: &mut RawDocument) -> Result<()> {
     let mut q = Reader::new(block);
     let n = q.u16()? as usize;
     for _ in 0..n {
-        let id = q.string()?;
+        let id = q.string()?.to_owned();
         let tag = q.u16()?;
         let v = read_value(&mut q, tag)?;
         out.parameters.push((id, cell(v)));
@@ -116,7 +123,7 @@ fn read_dataset(r: &mut Reader<'_>, out: &mut RawDocument, limits: Limits) -> Re
     let n = r.len()?;
     let block = r.take(n)?;
     let mut h = Reader::new(block);
-    let id = h.string()?;
+    let id = h.string()?.to_owned();
     if h.u16()? != VARIABLE {
         return Err(malformed("invalid constant block mark"));
     }
@@ -126,7 +133,7 @@ fn read_dataset(r: &mut Reader<'_>, out: &mut RawDocument, limits: Limits) -> Re
     let mut c = Reader::new(constants);
     let mut const_columns = Vec::new();
     for _ in 0..c.u16()? {
-        let name = c.string()?;
+        let name = c.string()?.to_owned();
         let tag = c.u16()?;
         let v = read_value(&mut c, tag)?;
         const_columns.push((name, variant_wire(v.0), cell(v)));
@@ -134,26 +141,22 @@ fn read_dataset(r: &mut Reader<'_>, out: &mut RawDocument, limits: Limits) -> Re
     if c.left() != 0 {
         return Err(malformed("trailing constant block"));
     }
-    let mut columns = Vec::new();
     let count = h.u16()? as usize;
     if count > limits.max_columns {
         return Err(Error::from(DecodeError::Limit("max_columns")));
     }
+    let mut columns = Vec::new();
+    let mut column_sizes = Vec::new();
     for _ in 0..count {
-        let name = h.string()?;
+        let name = h.string()?.to_owned();
         let code = h.u16()?;
         let size = h.u16()?;
         let attr = h.u16()?;
-        let mut sum = None;
         if attr & 0xf000 == 0x6000 {
-            sum = Some(h.string()?);
+            h.string()?;
         }
-        columns.push((
-            name,
-            column_wire(code),
-            if size == 0 { None } else { Some(size as usize) },
-            sum,
-        ));
+        columns.push((name, column_wire(code)));
+        column_sizes.push((size != 0).then(|| size.to_string()));
     }
     if h.left() != 0 {
         return Err(malformed("trailing dataset header"));
@@ -170,31 +173,18 @@ fn read_dataset(r: &mut Reader<'_>, out: &mut RawDocument, limits: Limits) -> Re
         }
         let body = r.take(n - 2)?;
         let mut q = Reader::new(body);
-        let _count = q.u16()? as usize;
         let row_type = row_wire(kind);
-        let mut values = Vec::new();
-        for (i, (name, wire, _, _)) in columns.iter().enumerate() {
-            if i >= _count {
-                break;
-            }
-            let tag = q.u16()?;
-            let v = read_value(&mut q, tag)?;
-            values.push((name.clone(), cell_for(v, *wire)));
-        }
-        let mut original = None;
-        if row_type == RowType::Update {
-            let n = q.u16()? as usize;
-            let mut values2 = Vec::new();
-            for (i, (name, wire, _, _)) in columns.iter().enumerate() {
-                if i >= n {
-                    break;
-                }
+        let mut read_cells = || -> Result<Vec<_>> {
+            let count = q.u16()? as usize;
+            let mut values = Vec::with_capacity(count.min(columns.len()));
+            for (name, wire) in columns.iter().take(count) {
                 let tag = q.u16()?;
-                let v = read_value(&mut q, tag)?;
-                values2.push((name.clone(), cell_for(v, *wire)));
+                values.push((name.clone(), cell_for(read_value(&mut q, tag)?, *wire)));
             }
-            original = Some(values2);
-        }
+            Ok(values)
+        };
+        let values = read_cells()?;
+        let original = (row_type == RowType::Update).then(read_cells).transpose()?;
         if q.left() != 0 {
             return Err(malformed("trailing binary row"));
         }
@@ -209,11 +199,8 @@ fn read_dataset(r: &mut Reader<'_>, out: &mut RawDocument, limits: Limits) -> Re
     }
     out.datasets.push(RawDataset {
         id,
-        columns: columns.iter().map(|(n, w, _, _)| (n.clone(), *w)).collect(),
-        column_sizes: columns
-            .iter()
-            .map(|(_, _, s, _)| s.map(|v| v.to_string()))
-            .collect(),
+        columns,
+        column_sizes,
         column_meta: Vec::new(),
         const_columns,
         const_column_sizes: Vec::new(),
@@ -256,12 +243,15 @@ fn cell(v: Value) -> RawValue {
 /// date type, string text in a BLOB column as its bytes.
 fn cell_for(v: Value, wire: WireType) -> RawValue {
     if let Some(millis) = v.2 {
-        return RawValue::Text(crate::driver::format_epoch(millis, &wire.to_string()));
+        return RawValue::Text(crate::driver::format_epoch(millis, wire.as_str()));
     }
     match v.1 {
         None => RawValue::Null,
         Some(b) if v.0 == 26 || wire == WireType::Blob && v.0 == 21 => RawValue::Bytes(b),
-        Some(b) => RawValue::Text(String::from_utf8_lossy(&b).into_owned()),
+        Some(b) => RawValue::Text(
+            String::from_utf8(b)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+        ),
     }
 }
 fn variant_wire(v: u16) -> WireType {

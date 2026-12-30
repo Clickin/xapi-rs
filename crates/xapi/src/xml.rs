@@ -93,28 +93,25 @@ pub fn decode_raw<R: Read>(input: R, limits: Limits) -> Result<RawDocument> {
                             let id = attr(&reader, &start, b"id")?.unwrap_or_default();
                             let wire = parse_wire(attr(&reader, &start, b"type")?.as_deref())?;
                             // The drivers fail on a BLOB constant without a value attribute.
-                            if wire == WireType::Blob && attr(&reader, &start, b"value")?.is_none()
-                            {
+                            let declared = attr(&reader, &start, b"value")?;
+                            if wire == WireType::Blob && declared.is_none() {
                                 return Err(Error::from(DecodeError::message(
                                     "BLOB ConstColumn has no value",
                                 )));
                             }
                             let value = if is_null(&reader, &start)? {
                                 RawValue::Null
-                            } else if attr(&reader, &start, b"value")?.is_none() {
+                            } else if declared.is_none() {
                                 RawValue::Missing
                             } else {
-                                RawValue::Text(attr(&reader, &start, b"value")?.unwrap_or_default())
+                                RawValue::Text(declared.unwrap_or_default())
                             };
                             current.const_columns.push((id, wire, value));
                         }
                     }
                     b"Col" if row.is_some() => {
-                        value_target = Some((
-                            attr(&reader, &start, b"id")?.unwrap_or_default(),
-                            true,
-                            is_null(&reader, &start)?,
-                        ))
+                        let (id, null) = col_attrs(&reader, &start)?;
+                        value_target = Some((id, true, null))
                     }
                     b"Parameter" => {
                         value.clear();
@@ -189,9 +186,10 @@ pub fn decode_raw<R: Read>(input: R, limits: Limits) -> Result<RawDocument> {
                         } else {
                             &mut current.values
                         };
+                        let (id, null) = col_attrs(&reader, &start)?;
                         target.push((
-                            attr(&reader, &start, b"id")?.unwrap_or_default(),
-                            if is_null(&reader, &start)? {
+                            id,
+                            if null {
                                 RawValue::Null
                             } else {
                                 RawValue::Text(String::new())
@@ -370,7 +368,8 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                         let id = attr(&reader, &start, b"id")?.unwrap_or_default();
                         let wire = parse_wire(attr(&reader, &start, b"type")?.as_deref())?;
                         // The drivers fail on a BLOB constant without a value attribute.
-                        if wire == WireType::Blob && attr(&reader, &start, b"value")?.is_none() {
+                        let declared = attr(&reader, &start, b"value")?;
+                        if wire == WireType::Blob && declared.is_none() {
                             return Err(Error::from(DecodeError::message(
                                 "BLOB ConstColumn has no value",
                             )));
@@ -385,12 +384,10 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                             )));
                         }
                         dataset_columns.push((id.clone(), wire));
-                        let raw = if is_null(&reader, &start)?
-                            || attr(&reader, &start, b"value")?.is_none()
-                        {
+                        let raw = if is_null(&reader, &start)? || declared.is_none() {
                             RawValue::Null
                         } else {
-                            let value = attr(&reader, &start, b"value")?.unwrap_or_default();
+                            let value = declared.unwrap_or_default();
                             enforce_scalar_limit(&value, limits)?;
                             RawValue::Text(value)
                         };
@@ -417,11 +414,8 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                         in_original = true;
                     }
                     b"Col" if row.is_some() => {
-                        value_target = Some((
-                            attr(&reader, &start, b"id")?.unwrap_or_default(),
-                            true,
-                            is_null(&reader, &start)?,
-                        ))
+                        let (id, null) = col_attrs(&reader, &start)?;
+                        value_target = Some((id, true, null))
                     }
                     b"Parameter" => {
                         value.clear();
@@ -576,7 +570,8 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                         let id = attr(&reader, &start, b"id")?.unwrap_or_default();
                         let wire = parse_wire(attr(&reader, &start, b"type")?.as_deref())?;
                         // The drivers fail on a BLOB constant without a value attribute.
-                        if wire == WireType::Blob && attr(&reader, &start, b"value")?.is_none() {
+                        let declared = attr(&reader, &start, b"value")?;
+                        if wire == WireType::Blob && declared.is_none() {
                             return Err(Error::from(DecodeError::message(
                                 "BLOB ConstColumn has no value",
                             )));
@@ -593,10 +588,10 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                         dataset_columns.push((id.clone(), wire));
                         let raw = if is_null(&reader, &start)? {
                             RawValue::Null
-                        } else if attr(&reader, &start, b"value")?.is_none() {
+                        } else if declared.is_none() {
                             RawValue::Missing
                         } else {
-                            let value = attr(&reader, &start, b"value")?.unwrap_or_default();
+                            let value = declared.unwrap_or_default();
                             enforce_scalar_limit(&value, limits)?;
                             RawValue::Text(value)
                         };
@@ -608,24 +603,20 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                     }
                     b"Col" => {
                         if let Some(current) = row.as_mut() {
-                            let id = attr(&reader, &start, b"id")?.unwrap_or_default();
-                            let raw = if is_null(&reader, &start)? {
+                            let (id, null) = col_attrs(&reader, &start)?;
+                            let raw = if null {
                                 RawValue::Null
                             } else {
                                 RawValue::Text(String::new())
                             };
-                            let wire = dataset.as_deref().and_then(|dataset| {
-                                dataset_columns
-                                    .iter()
-                                    .find(|(column, _)| column == &id)
-                                    .map(|(_, wire)| *wire)
-                                    .or_else(|| T::dataset_wire(dataset, &id))
-                            });
                             let target = if in_original {
                                 current.original.as_mut().unwrap_or(&mut current.values)
                             } else {
                                 &mut current.values
                             };
+                            let wire = dataset.as_deref().and_then(|name| {
+                                crate::column_wire::<T>(name, &dataset_columns, target.len(), &id)
+                            });
                             target.push((id, optimize_for::<T>(raw, wire, limits)?));
                         }
                     }
@@ -641,25 +632,6 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                             } else {
                                 RawValue::Text(std::mem::take(&mut value))
                             };
-                            let wire = if is_col {
-                                dataset.as_deref().and_then(|dataset| {
-                                    dataset_columns
-                                        .iter()
-                                        .find(|(column, _)| column == &id)
-                                        .map(|(_, wire)| *wire)
-                                        .or_else(|| T::dataset_wire(dataset, &id))
-                                })
-                            } else {
-                                T::schema()
-                                    .fields
-                                    .iter()
-                                    .find(|field| {
-                                        field.kind == crate::RootFieldKind::Parameter
-                                            && field.id == id
-                                    })
-                                    .map(|field| field.wire)
-                            };
-                            let raw = optimize_for::<T>(raw, wire, limits)?;
                             if is_col {
                                 if let Some(current) = row.as_mut() {
                                     let target = if in_original {
@@ -667,9 +639,26 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                                     } else {
                                         &mut current.values
                                     };
-                                    target.push((id, raw));
+                                    let wire = dataset.as_deref().and_then(|name| {
+                                        crate::column_wire::<T>(
+                                            name,
+                                            &dataset_columns,
+                                            target.len(),
+                                            &id,
+                                        )
+                                    });
+                                    target.push((id, optimize_for::<T>(raw, wire, limits)?));
                                 }
                             } else {
+                                let wire = T::schema()
+                                    .fields
+                                    .iter()
+                                    .find(|field| {
+                                        field.kind == crate::RootFieldKind::Parameter
+                                            && field.id == id
+                                    })
+                                    .map(|field| field.wire);
+                                let raw = optimize_for::<T>(raw, wire, limits)?;
                                 decoder.parameter(&id, &raw)?;
                                 decoder.parameter_wire(parameter_wire.take())?;
                             }
@@ -725,7 +714,10 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
 }
 
 fn parse_row_type(value: Option<&str>) -> Result<RowType> {
-    match value.unwrap_or("N").to_ascii_uppercase().as_str() {
+    let Some(value) = value else {
+        return Ok(RowType::Normal);
+    };
+    match value.to_ascii_uppercase().as_str() {
         "N" | "NORMAL" => Ok(RowType::Normal),
         "I" | "INSERT" => Ok(RowType::Insert),
         "U" | "UPDATE" => Ok(RowType::Update),
@@ -763,6 +755,36 @@ fn parse_wire(value: Option<&str>) -> Result<crate::WireType> {
         "BOOLEAN" | "BOOL" => Ok(crate::WireType::Boolean),
         _ => Ok(crate::WireType::String),
     }
+}
+
+fn col_attrs<R: Read>(
+    reader: &Reader<std::io::BufReader<R>>,
+    start: &BytesStart<'_>,
+) -> Result<(String, bool)> {
+    let mut id = None;
+    let mut null = None;
+    let mut is_null = None;
+    for item in start.attributes() {
+        let item = item.map_err(|error| malformed(format!("invalid XML attribute: {error}")))?;
+        let key = item.key.local_name();
+        let slot = match key.as_ref() {
+            b"id" => &mut id,
+            b"null" => &mut null,
+            b"isNull" => &mut is_null,
+            _ => continue,
+        };
+        if slot.is_none() {
+            *slot = Some(
+                item.decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())
+                    .map_err(|error| malformed(format!("invalid XML attribute value: {error}")))?
+                    .into_owned(),
+            );
+        }
+    }
+    Ok((
+        id.unwrap_or_default(),
+        null.as_deref() == Some("true") || is_null.as_deref() == Some("true"),
+    ))
 }
 
 fn attr<R: Read>(

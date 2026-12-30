@@ -10,13 +10,25 @@ const US: u8 = 0x1f;
 const ETX: u8 = 0x03;
 
 pub fn decode_raw<R: Read>(
-    mut input: R,
+    input: R,
     format: Format,
     limits: Limits,
     strict: bool,
 ) -> Result<RawDocument> {
     let mut bytes = Vec::new();
-    input.read_to_end(&mut bytes).map_err(Error::from)?;
+    input
+        .take(limits.max_document_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(Error::from)?;
+    decode_slice(&bytes, format, limits, strict)
+}
+
+pub(crate) fn decode_slice(
+    bytes: &[u8],
+    format: Format,
+    limits: Limits,
+    strict: bool,
+) -> Result<RawDocument> {
     if bytes.len() as u64 > limits.max_document_bytes {
         return Err(Error::from(DecodeError::Limit("max_document_bytes")));
     }
@@ -31,17 +43,15 @@ pub fn decode_raw<R: Read>(
         return Ok(document);
     }
     let mut dataset = None;
-    let mut columns = Vec::new();
-    let mut const_columns = Vec::new();
-    let mut pending: Option<RawRow> = None;
+    let profile = format_profile(format);
     for record in records {
         if record.is_empty() || record == [ETX] {
             continue;
         }
-        let fields = record.split(|byte| *byte == US).collect::<Vec<_>>();
-        let first = text(fields[0])?;
+        let mut fields = record.split(|byte| *byte == US);
+        let first = text(fields.next().unwrap_or_default())?;
         if dataset.is_none() && !first.starts_with("Dataset:") {
-            let parameter = first.as_str();
+            let parameter = first;
             let (header, value, has_value) = parameter
                 .split_once('=')
                 .map(|(header, value)| (header, value, true))
@@ -50,7 +60,7 @@ pub fn decode_raw<R: Read>(
             document.parameters.push((
                 id,
                 if has_value {
-                    scalar_for(value, format_profile(format))
+                    scalar_for(value, profile)
                 } else {
                     RawValue::Missing
                 },
@@ -70,43 +80,8 @@ pub fn decode_raw<R: Read>(
                 const_column_sizes: Vec::new(),
                 rows: Vec::new(),
             });
-            columns.clear();
-            const_columns.clear();
-            pending = None;
             if strict && id.is_empty() {
                 return Err(malformed("empty SSV dataset id"));
-            }
-            continue;
-        }
-        if first == "_Const_" {
-            const_columns.clear();
-            for field in &fields[1..] {
-                let descriptor = text(field)?;
-                let (header, value, has_value) = descriptor
-                    .split_once('=')
-                    .map(|(header, value)| (header, value, true))
-                    .unwrap_or((descriptor.as_str(), "", false));
-                let (id, wire) = typed_name(header)?;
-                if has_value {
-                    // A constant has no null marker: the drivers keep \x03 as the character.
-                    const_columns.push((id, wire, RawValue::Text(value.to_owned())));
-                }
-            }
-            if let Some(current) = dataset.as_mut() {
-                current.const_columns = const_columns.clone();
-            }
-            continue;
-        }
-        if first == "_RowType_" {
-            columns.clear();
-            for field in &fields[1..] {
-                let descriptor = text(field)?;
-                let (id, wire) = column(&descriptor)?;
-                columns.push((id, wire));
-            }
-            if let Some(current) = dataset.as_mut() {
-                current.columns = columns.clone();
-                current.const_columns = const_columns.clone();
             }
             continue;
         }
@@ -116,7 +91,33 @@ pub fn decode_raw<R: Read>(
             }
             continue;
         };
-        let kind = match first.as_str() {
+        if first == "_Const_" {
+            current.const_columns.clear();
+            for field in fields {
+                let descriptor = text(field)?;
+                let (header, value, has_value) = descriptor
+                    .split_once('=')
+                    .map(|(header, value)| (header, value, true))
+                    .unwrap_or((descriptor, "", false));
+                let (id, wire) = typed_name(header)?;
+                if has_value {
+                    // A constant has no null marker: the drivers keep \x03 as the character.
+                    current
+                        .const_columns
+                        .push((id, wire, RawValue::Text(value.to_owned())));
+                }
+            }
+            continue;
+        }
+        if first == "_RowType_" {
+            current.columns.clear();
+            for field in fields {
+                let descriptor = text(field)?;
+                current.columns.push(column(descriptor)?);
+            }
+            continue;
+        }
+        let kind = match first {
             "N" => RowType::Normal,
             "I" => RowType::Insert,
             "U" => RowType::Update,
@@ -124,42 +125,30 @@ pub fn decode_raw<R: Read>(
             "O" => RowType::Original,
             _ => continue,
         };
-        let values = fields[1..]
+        let values = current
+            .columns
             .iter()
-            .enumerate()
-            .filter_map(|(index, value)| {
-                columns.get(index).map(|(id, _)| {
-                    (
-                        id.clone(),
-                        scalar_for(
-                            std::str::from_utf8(value).unwrap_or_default(),
-                            format_profile(format),
-                        ),
-                    )
-                })
+            .zip(fields)
+            .map(|((id, _), value)| {
+                (
+                    id.clone(),
+                    scalar_for(std::str::from_utf8(value).unwrap_or_default(), profile),
+                )
             })
-            .collect::<Vec<_>>();
+            .collect();
         if kind == RowType::Original {
-            if let Some(row) = pending.as_mut() {
+            if let Some(row) = current.rows.last_mut() {
                 row.original = Some(values);
             }
         } else {
-            if let Some(row) = pending.take() {
-                current.rows.push(row);
+            if current.rows.len() >= limits.max_rows {
+                return Err(Error::from(DecodeError::Limit("max_rows")));
             }
-            pending = Some(RawRow {
+            current.rows.push(RawRow {
                 row_type: kind,
                 values,
                 original: None,
             });
-        }
-        if current.rows.len() > limits.max_rows {
-            return Err(Error::from(DecodeError::Limit("max_rows")));
-        }
-    }
-    if let Some(current) = dataset.as_mut() {
-        if let Some(row) = pending.take() {
-            current.rows.push(row);
         }
     }
     if let Some(current) = dataset {
@@ -169,15 +158,11 @@ pub fn decode_raw<R: Read>(
 }
 
 fn column(field: &str) -> Result<(String, WireType)> {
-    let (id, wire) = typed_name(
-        field
-            .split(':')
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(":")
-            .as_str(),
-    )?;
-    Ok((id, wire))
+    let end = field
+        .match_indices(':')
+        .nth(1)
+        .map_or(field.len(), |(i, _)| i);
+    typed_name(&field[..end])
 }
 fn typed_name(value: &str) -> Result<(String, WireType)> {
     let (id, type_and_size) = value.split_once(':').unwrap_or((value, "STRING"));
@@ -235,8 +220,8 @@ fn format_profile(format: Format) -> &'static str {
         _ => "nexacro-ssv",
     }
 }
-fn text(value: &[u8]) -> Result<String> {
-    String::from_utf8(value.to_vec()).map_err(|_| malformed("SSV is not UTF-8"))
+fn text(value: &[u8]) -> Result<&str> {
+    std::str::from_utf8(value).map_err(|_| malformed("SSV is not UTF-8"))
 }
 fn malformed(message: &str) -> Error {
     Error::from(DecodeError::message(message))

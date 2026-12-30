@@ -76,6 +76,20 @@ pub fn raw_take(row: &mut Vec<(String, RawValue)>, id: &str) -> RawValue {
         .unwrap_or(RawValue::Missing)
 }
 
+fn column_wire<T: XapiRoot>(
+    dataset: &str,
+    columns: &[(String, WireType)],
+    index: usize,
+    id: &str,
+) -> Option<WireType> {
+    columns
+        .get(index)
+        .filter(|(name, _)| name == id)
+        .or_else(|| columns.iter().find(|(name, _)| name == id))
+        .map(|(_, wire)| *wire)
+        .or_else(|| T::dataset_wire(dataset, id))
+}
+
 pub(crate) fn optimize_raw(
     value: RawValue,
     wire: Option<WireType>,
@@ -426,7 +440,16 @@ fn validate_limits(document: &RawDocument, limits: Limits) -> Result<()> {
 }
 
 pub fn from_slice<T: XapiRoot>(bytes: &[u8], format: Format) -> Result<T> {
-    from_reader(bytes, format)
+    match format {
+        Format::NexacroJson10 => json::decode_slice(bytes),
+        Format::XPlatformSsv | Format::NexacroSsv => {
+            T::decode_raw(ssv::decode_slice(bytes, format, Limits::default(), false)?)
+        }
+        Format::NexacroBinary5000 | Format::XPlatformBinary5000 => {
+            T::decode_raw(binary::decode_slice(bytes, Limits::default())?)
+        }
+        _ => from_reader(bytes, format),
+    }
 }
 
 pub fn to_writer<T, W>(writer: W, value: &T, format: Format) -> Result<()>
@@ -864,6 +887,58 @@ mod tests {
 
         let empty = br#"<Root><Parameters><Parameter id="ErrorCode">0</Parameter></Parameters><Datasets><Dataset id="users"/></Datasets></Root>"#;
         assert!(codec.decode::<Response, _>(empty.as_slice()).is_ok());
+    }
+
+    #[test]
+    fn slice_and_reader_agree_on_escaped_text_and_numeric_lexicals() {
+        let input = br#"{"Parameters":{"n":-1.2300e+4,"s":"a\uD83D\uDE00\\b","plain":"abc"}}"#;
+        let doc: RawDocument = from_slice(input, Format::NexacroJson10).unwrap();
+        assert_eq!(
+            doc,
+            from_reader(input.as_slice(), Format::NexacroJson10).unwrap()
+        );
+        assert_eq!(
+            raw_get(&doc.parameters, "n"),
+            &RawValue::Text("-1.2300e+4".into())
+        );
+        assert_eq!(
+            raw_get(&doc.parameters, "s"),
+            &RawValue::Text("a😀\\b".into())
+        );
+        let nested = format!(r#"{{"unknown":{}0{}}}"#, "[".repeat(64), "]".repeat(64));
+        assert!(from_slice::<RawDocument>(nested.as_bytes(), Format::NexacroJson10).is_err());
+    }
+
+    #[test]
+    fn ssv_keeps_last_row_per_dataset_and_counts_it_towards_limit() {
+        let input = b"SSV:UTF-8\x1eDataset:a\x1e_RowType_\x1fname\x1eU\x1fnew\x1eO\x1fold\x1eDataset:b\x1e_RowType_\x1fname\x1eN\x1flast\x1e";
+        let doc: RawDocument = from_slice(input, Format::NexacroSsv).unwrap();
+        let row = &doc.datasets[0].rows[0];
+        assert_eq!(
+            raw_get(row.original.as_ref().unwrap(), "name"),
+            &RawValue::Text("old".into())
+        );
+        assert_eq!(doc.datasets[1].rows.len(), 1);
+        let limits = Limits {
+            max_rows: 0,
+            ..Limits::default()
+        };
+        assert!(from_reader_with_limits::<RawDocument, _>(
+            input.as_slice(),
+            Format::NexacroSsv,
+            limits
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn xml_col_attributes_handle_reordered_null_flags_and_escaped_ids() {
+        let input = br#"<Root><Dataset id="rows"><Rows><Row><Col isNull="true" id="a&amp;b"/><Col id="c" null="true"></Col></Row></Rows></Dataset></Root>"#;
+        let doc: RawDocument = from_slice(input, Format::NexacroXml4000).unwrap();
+        assert_eq!(
+            doc.datasets[0].rows[0].values,
+            [("a&b".into(), RawValue::Null), ("c".into(), RawValue::Null)]
+        );
     }
 
     #[test]

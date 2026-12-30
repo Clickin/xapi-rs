@@ -11,7 +11,7 @@
 //! empty one when it has none), and a cell the updated row leaves out keeps
 //! the original value. Other rows are written without an original row.
 
-use std::io::Write;
+use std::{borrow::Cow, fmt::Write as _, io::Write};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 
@@ -167,6 +167,14 @@ fn trim_if_space(value: &str) -> &str {
     }
 }
 
+fn without_commas(value: &str) -> Cow<'_, str> {
+    if value.contains(',') {
+        Cow::Owned(value.replace(',', ""))
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
 fn signed_digits(value: &str, digit: fn(u8) -> bool) -> bool {
     let body = value.strip_prefix(['+', '-']).unwrap_or(value);
     !body.is_empty() && body.bytes().all(digit)
@@ -177,7 +185,7 @@ pub fn java_integer(value: &str, bits: u32) -> String {
     if value.is_empty() {
         return "0".to_owned();
     }
-    let value = trim_if_space(value).replace(',', "");
+    let value = without_commas(trim_if_space(value));
     if !value.contains('.') {
         if bits == 32 && (value.starts_with("0x") || value.starts_with("0X")) {
             let hex = &value[2..];
@@ -285,7 +293,7 @@ pub fn java_big_decimal(value: &str) -> Option<String> {
     if value.is_empty() {
         return None;
     }
-    let decimal = JavaDecimal::parse(&value.replace(',', ""))?;
+    let decimal = JavaDecimal::parse(&without_commas(value))?;
     let digits = decimal.digits.trim_start_matches('0');
     let digits = if digits.is_empty() { "0" } else { digits };
     let sign = if decimal.negative && digits != "0" {
@@ -384,7 +392,7 @@ fn java_hex_double(value: &str) -> Option<f64> {
 /// `StringTypeConverter.toDouble` (64 bits) or `toFloat` (32 bits) followed by
 /// `Double.toString` or `Float.toString`.
 pub fn java_floating(value: &str, bits: u32) -> String {
-    let value = value.replace(',', "");
+    let value = without_commas(value);
     let value = trim_java(&value);
     let x = if is_java_double(value) {
         let text = value.trim_end_matches(['f', 'F', 'd', 'D']);
@@ -625,26 +633,33 @@ pub fn format_epoch(millis: f64, data_type: &str) -> String {
 
 /// A value as the writers see it: missing, null, or a lexical (`""` is empty).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Cell {
+enum Cell<'a> {
     Missing,
     Null,
-    Value(String),
+    Value(Cow<'a, str>),
 }
 
-impl Cell {
-    fn of(value: &RawValue) -> Self {
+impl<'a> Cell<'a> {
+    fn of(value: &'a RawValue) -> Self {
         match value {
             RawValue::Missing => Self::Missing,
             RawValue::Null => Self::Null,
-            RawValue::Text(text) => Self::Value(text.clone()),
-            RawValue::Bytes(bytes) => Self::Value(STANDARD.encode(bytes)),
+            RawValue::Text(text) => Self::Value(Cow::Borrowed(text)),
+            RawValue::Bytes(bytes) => Self::Value(Cow::Owned(STANDARD.encode(bytes))),
         }
     }
 
     /// Converted to the type as the drivers convert a written value.
     fn encoded(self, data_type: &str) -> Self {
         match self {
-            Self::Value(text) => encode(data_type, &text).map_or(Self::Null, Self::Value),
+            Self::Value(text)
+                if text.is_empty() || matches!(data_type, "STRING" | "CHAR" | "BLOB" | "FILE") =>
+            {
+                Self::Value(text)
+            }
+            Self::Value(text) => {
+                encode_value(data_type, &text).map_or(Self::Null, |v| Self::Value(v.into()))
+            }
             other => other,
         }
     }
@@ -657,54 +672,98 @@ impl Cell {
     }
 }
 
-struct Row {
+type Fields = [(String, RawValue)];
+
+#[derive(Clone, Copy)]
+struct Values<'a> {
+    ordered: bool,
+    base: &'a Fields,
+    updates: &'a Fields,
+}
+
+impl<'a> Values<'a> {
+    fn cells(
+        self,
+        dataset: &'a RawDataset,
+    ) -> impl Iterator<Item = (&'a str, &'static str, &'a RawValue)> {
+        dataset
+            .columns
+            .iter()
+            .enumerate()
+            .map(move |(index, (id, wire))| {
+                let value = if self.ordered {
+                    &self.base[index].1
+                } else {
+                    self.get(id)
+                };
+                (id.as_str(), wire.as_str(), value)
+            })
+    }
+
+    fn get(self, id: &str) -> &'a RawValue {
+        // The last update wins, including explicit Missing and Null.
+        self.updates
+            .iter()
+            .rev()
+            .find(|(key, _)| key == id)
+            .map_or_else(|| crate::raw_get(self.base, id), |(_, value)| value)
+    }
+}
+
+struct Row<'a> {
     row_type: RowType,
-    values: Vec<(String, RawValue)>,
-    original: Option<Vec<(String, RawValue)>>,
+    values: Values<'a>,
+    original: Option<Values<'a>>,
 }
 
-impl Row {
-    fn get(&self, id: &str) -> Cell {
-        Cell::of(crate::raw_get(&self.values, id))
-    }
-}
-
-/// The rows of a dataset in the order and shape the drivers write them.
-fn driver_rows(dataset: &RawDataset) -> Vec<Row> {
-    let mut live = Vec::new();
-    let mut removed = Vec::new();
-    for row in &dataset.rows {
-        match row.row_type {
-            RowType::Original => continue,
-            RowType::Delete => removed.push(Row {
-                row_type: RowType::Delete,
-                values: row.values.clone(),
-                original: None,
-            }),
-            RowType::Update => {
-                let original = row.original.clone().unwrap_or_default();
-                let mut values = original.clone();
-                for (id, value) in &row.values {
-                    match values.iter_mut().find(|(column, _)| column == id) {
-                        Some(cell) => cell.1 = value.clone(),
-                        None => values.push((id.clone(), value.clone())),
-                    }
-                }
-                live.push(Row {
-                    row_type: RowType::Update,
-                    values,
-                    original: Some(original),
-                });
+fn driver_rows(dataset: &RawDataset) -> impl Iterator<Item = Row<'_>> {
+    // Only unique columns can use positional access without changing duplicate-key semantics.
+    let mut seen = std::collections::HashSet::new();
+    let unique = dataset.columns.iter().all(|(id, _)| seen.insert(id));
+    let is_ordered = move |base: &Fields| {
+        unique
+            && base.len() == dataset.columns.len()
+            && base
+                .iter()
+                .zip(&dataset.columns)
+                .all(|((id, _), (column, _))| id == column)
+    };
+    let live = dataset
+        .rows
+        .iter()
+        .filter(|r| !matches!(r.row_type, RowType::Original | RowType::Delete));
+    let removed = dataset
+        .rows
+        .iter()
+        .filter(|r| r.row_type == RowType::Delete);
+    live.chain(removed).map(move |row| {
+        let original = (row.row_type == RowType::Update).then(|| {
+            let base = row.original.as_deref().unwrap_or_default();
+            Values {
+                ordered: is_ordered(base),
+                base,
+                updates: &[],
             }
-            row_type => live.push(Row {
-                row_type,
-                values: row.values.clone(),
-                original: None,
-            }),
+        });
+        let ordered = is_ordered(&row.values);
+        let values = match original {
+            Some(old) if !ordered => Values {
+                ordered: false,
+                updates: &row.values,
+                ..old
+            },
+            _ => Values {
+                ordered,
+                base: &row.values,
+                updates: &[],
+            },
+        };
+        Row {
+            row_type: row.row_type,
+            values,
+            original,
         }
-    }
-    live.extend(removed);
-    live
+    })
 }
 
 // --------------------------------------------------------------- document
@@ -734,28 +793,29 @@ fn encode_error(message: impl Into<String>) -> Error {
 /// The text of a parameter or cell in XML and JSON, or `None` when the
 /// drivers write no value. An unset BOOLEAN is written as 0, an empty number
 /// as its zero.
-fn scalar_text(data_type: &str, cell: &Cell) -> Option<String> {
-    let name = type_name(data_type);
+fn scalar_text<'a>(data_type: &str, cell: Cell<'a>) -> Option<Cow<'a, str>> {
     match cell {
-        Cell::Value(text) if !text.is_empty() => Some(text.clone()),
-        Cell::Value(_) => match name.as_str() {
-            "STRING" | "CHAR" | "FILE" | "BLOB" => Some(String::new()),
-            "BOOLEAN" => Some("0".to_owned()),
-            _ => None,
-        },
-        _ if name == "BOOLEAN" => Some("0".to_owned()),
+        Cell::Value(text)
+            if !text.is_empty() || matches!(data_type, "STRING" | "CHAR" | "FILE" | "BLOB") =>
+        {
+            Some(text)
+        }
+        _ if data_type == "BOOLEAN" => Some("0".into()),
         _ => None,
     }
 }
 
 /// The value of a constant column in the text formats: as given, except that
 /// a BOOLEAN constant is always 1 or 0 (null and empty as 0).
-fn const_text(data_type: &str, cell: &Cell) -> Option<String> {
-    if type_name(data_type) == "BOOLEAN" && *cell != Cell::Missing {
+fn const_text<'a>(data_type: &str, cell: Cell<'a>) -> Option<Cow<'a, str>> {
+    if data_type == "BOOLEAN" && cell != Cell::Missing {
         let truth = cell.lexical().is_some_and(is_true);
-        return Some((if truth { "1" } else { "0" }).to_owned());
+        return Some((if truth { "1" } else { "0" }).into());
     }
-    cell.lexical().map(str::to_owned)
+    match cell {
+        Cell::Value(text) => Some(text),
+        _ => None,
+    }
 }
 
 // --------------------------------------------------------------------- XML
@@ -780,22 +840,22 @@ pub fn write_xml<W: Write>(mut output: W, document: &RawDocument, xplatform: boo
     } else {
         out.push_str("\t<Parameters>\n");
         for (index, (id, value)) in document.parameters.iter().enumerate() {
-            let data_type = parameter_type(document, index);
-            let text = scalar_text(&data_type, &Cell::of(value).encoded(&data_type));
+            let data_type = &parameter_type(document, index);
+            let text = scalar_text(data_type, Cell::of(value).encoded(data_type));
             out.push_str("\t\t<Parameter id=\"");
-            out.push_str(&escape_xml(id, xplatform)?);
+            escape_xml(&mut out, id, xplatform)?;
             out.push_str("\" type=\"");
-            out.push_str(&escape_xml(&wire_type(&data_type), xplatform)?);
+            escape_xml(&mut out, &wire_type(data_type), xplatform)?;
             out.push('"');
             let Some(text) = text else {
                 out.push_str("/>\n");
                 continue;
             };
-            if is_blob(&data_type) {
+            if is_blob(data_type) {
                 out.push_str(" encrypt=\"base64\"");
             }
             out.push('>');
-            out.push_str(&escape_xml(&text, xplatform)?);
+            escape_xml(&mut out, &text, xplatform)?;
             out.push_str("</Parameter>\n");
         }
         out.push_str("\t</Parameters>\n");
@@ -809,22 +869,22 @@ pub fn write_xml<W: Write>(mut output: W, document: &RawDocument, xplatform: boo
 
 fn write_xml_dataset(out: &mut String, dataset: &RawDataset, xplatform: bool) -> Result<()> {
     out.push_str("\t<Dataset id=\"");
-    out.push_str(&escape_xml(&dataset.id, xplatform)?);
+    escape_xml(out, &dataset.id, xplatform)?;
     out.push_str("\">\n\t\t<ColumnInfo>\n");
     if !xplatform {
         write_xml_constants(out, dataset, xplatform)?;
     }
     for (index, (id, wire)) in dataset.columns.iter().enumerate() {
-        let data_type = wire.to_string();
+        let data_type = wire.as_str();
         out.push_str("\t\t\t<Column id=\"");
-        out.push_str(&escape_xml(id, xplatform)?);
+        escape_xml(out, id, xplatform)?;
         out.push_str("\" type=\"");
-        out.push_str(&escape_xml(&wire_type(&data_type), xplatform)?);
+        escape_xml(out, &wire_type(data_type), xplatform)?;
         out.push_str("\" size=\"");
-        let size = column_size(&dataset.column_sizes, index, default_size(&data_type));
-        out.push_str(&escape_xml(&size, xplatform)?);
+        let size = column_size(&dataset.column_sizes, index, default_size(data_type));
+        escape_xml(out, &size, xplatform)?;
         out.push('"');
-        if is_blob(&data_type) {
+        if is_blob(data_type) {
             out.push_str(" encrypt=\"base64\"");
         }
         out.push_str("/>\n");
@@ -842,8 +902,8 @@ fn write_xml_dataset(out: &mut String, dataset: &RawDataset, xplatform: bool) ->
             _ => {}
         }
         out.push_str(">\n");
-        write_xml_cells(out, dataset, &row.values, "\t\t\t\t", xplatform, false)?;
-        if let Some(original) = &row.original {
+        write_xml_cells(out, dataset, row.values, "\t\t\t\t", xplatform, false)?;
+        if let Some(original) = row.original {
             out.push_str("\t\t\t\t<OrgRow>\n");
             write_xml_cells(out, dataset, original, "\t\t\t\t\t", xplatform, true)?;
             out.push_str("\t\t\t\t</OrgRow>\n");
@@ -856,25 +916,25 @@ fn write_xml_dataset(out: &mut String, dataset: &RawDataset, xplatform: bool) ->
 
 fn write_xml_constants(out: &mut String, dataset: &RawDataset, xplatform: bool) -> Result<()> {
     for (index, (id, wire, value)) in dataset.const_columns.iter().enumerate() {
-        let data_type = wire.to_string();
+        let data_type = wire.as_str();
         out.push_str("\t\t\t<ConstColumn id=\"");
-        out.push_str(&escape_xml(id, xplatform)?);
+        escape_xml(out, id, xplatform)?;
         out.push_str("\" type=\"");
-        out.push_str(&escape_xml(&wire_type(&data_type), xplatform)?);
+        escape_xml(out, &wire_type(data_type), xplatform)?;
         out.push_str("\" size=\"");
-        let size = column_size(&dataset.const_column_sizes, index, default_size(&data_type));
-        out.push_str(&escape_xml(&size, xplatform)?);
+        let size = column_size(&dataset.const_column_sizes, index, default_size(data_type));
+        escape_xml(out, &size, xplatform)?;
         out.push('"');
-        let Some(text) = const_text(&data_type, &Cell::of(value)) else {
+        let Some(text) = const_text(data_type, Cell::of(value)) else {
             out.push_str("/>\n");
             continue;
         };
-        let blob = is_blob(&data_type);
+        let blob = is_blob(data_type);
         if blob {
             out.push_str(" encrypt=\"base64\"");
         }
         out.push_str(" value=\"");
-        out.push_str(&escape_xml(&text, xplatform)?);
+        escape_xml(out, &text, xplatform)?;
         out.push('"');
         out.push_str(if blob { "></ConstColumn>\n" } else { "/>\n" });
     }
@@ -884,33 +944,31 @@ fn write_xml_constants(out: &mut String, dataset: &RawDataset, xplatform: bool) 
 fn write_xml_cells(
     out: &mut String,
     dataset: &RawDataset,
-    values: &[(String, RawValue)],
+    values: Values<'_>,
     indent: &str,
     xplatform: bool,
     original: bool,
 ) -> Result<()> {
-    for (id, wire) in &dataset.columns {
-        let data_type = wire.to_string();
-        let cell = Cell::of(crate::raw_get(values, id)).encoded(&data_type);
+    for (id, data_type, raw) in values.cells(dataset) {
+        let cell = Cell::of(raw).encoded(data_type);
         let text = match cell {
             Cell::Value(text) => text,
             // The drivers hold an unset BOOLEAN as false; an original row the
             // driver never filled has no cells.
             _ if original || data_type != "BOOLEAN" => continue,
-            _ => "0".to_owned(),
+            _ => "0".into(),
         };
         out.push_str(indent);
         out.push_str("<Col id=\"");
-        out.push_str(&escape_xml(id, xplatform)?);
+        escape_xml(out, id, xplatform)?;
         out.push_str("\">");
-        out.push_str(&escape_xml(&text, xplatform)?);
+        escape_xml(out, &text, xplatform)?;
         out.push_str("</Col>\n");
     }
     Ok(())
 }
 
-fn escape_xml(value: &str, xplatform: bool) -> Result<String> {
-    let mut out = String::with_capacity(value.len());
+fn escape_xml(out: &mut String, value: &str, xplatform: bool) -> Result<()> {
     for c in value.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -919,7 +977,7 @@ fn escape_xml(value: &str, xplatform: bool) -> Result<String> {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
             ' ' if xplatform => out.push_str("&#32;"),
-            c if c < ' ' && xplatform => out.push_str(&format!("&#{};", c as u32)),
+            c if c < ' ' && xplatform => write!(out, "&#{};", c as u32).unwrap(),
             c if c < ' ' && !matches!(c, '\t' | '\n' | '\r') => {
                 return Err(encode_error(format!(
                     "character U+{:04X} is not valid XML 1.0",
@@ -929,18 +987,17 @@ fn escape_xml(value: &str, xplatform: bool) -> Result<String> {
             c => out.push(c),
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 // -------------------------------------------------------------------- JSON
 
 /// A JSON value the JSON writer builds: a string, an array, or an object
 /// whose keys come out in `java.util.HashMap` order.
-enum Json {
-    Text(String),
-    Array(Vec<Json>),
-    Object(Vec<(&'static str, Json)>),
-    Row(Vec<(String, Json)>),
+enum Json<'a> {
+    Text(Cow<'a, str>),
+    Array(Vec<Json<'a>>),
+    Object(Vec<(&'a str, Json<'a>)>),
 }
 
 /// The bucket `java.util.HashMap` puts a key in.
@@ -987,18 +1044,6 @@ fn write_json_value(out: &mut String, value: &Json) {
             }
             out.push('}');
         }
-        Json::Row(fields) => {
-            out.push('{');
-            for (index, (key, item)) in fields.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                write_json_string(out, key);
-                out.push(':');
-                write_json_value(out, item);
-            }
-            out.push('}');
-        }
     }
 }
 
@@ -1006,44 +1051,50 @@ fn write_json_value(out: &mut String, value: &Json) {
 /// U+0000-U+001F, U+007F-U+009F and U+2000-U+20FF become an upper-case
 /// `\uXXXX`, nothing else is.
 fn write_json_string(out: &mut String, value: &str) {
+    out.reserve(value.len() + 2);
     out.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '/' => out.push_str("\\/"),
-            c if c <= '\u{1f}'
-                || ('\u{7f}'..='\u{9f}').contains(&c)
-                || ('\u{2000}'..='\u{20ff}').contains(&c) =>
-            {
-                out.push_str(&format!("\\u{:04X}", c as u32))
+    let mut start = 0;
+    for (i, c) in value.char_indices() {
+        let escaped = match c {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\u{8}' => "\\b",
+            '\u{c}' => "\\f",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            '/' => "\\/",
+            '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{2000}'..='\u{20ff}' => {
+                out.push_str(&value[start..i]);
+                write!(out, "\\u{:04X}", c as u32).unwrap();
+                start = i + c.len_utf8();
+                continue;
             }
-            c => out.push(c),
-        }
+            _ => continue,
+        };
+        out.push_str(&value[start..i]);
+        out.push_str(escaped);
+        start = i + c.len_utf8();
     }
+    out.push_str(&value[start..]);
     out.push('"');
 }
 
 /// Writes the Nexacro JSON the driver writes (json-simple): keys in hash
 /// order, every value a string.
 pub fn write_json<W: Write>(mut output: W, document: &RawDocument) -> Result<()> {
-    let mut root = vec![("version", Json::Text("1.0".to_owned()))];
+    let mut root = vec![("version", Json::Text("1.0".into()))];
     let parameters = document
         .parameters
         .iter()
         .enumerate()
         .map(|(index, (id, value))| {
-            let data_type = parameter_type(document, index);
+            let data_type = &parameter_type(document, index);
             let mut fields = vec![
-                ("id", Json::Text(id.clone())),
-                ("type", Json::Text(wire_type(&data_type))),
+                ("id", Json::Text(id.as_str().into())),
+                ("type", Json::Text(wire_type(data_type).into())),
             ];
-            if let Some(text) = scalar_text(&data_type, &Cell::of(value).encoded(&data_type)) {
+            if let Some(text) = scalar_text(data_type, Cell::of(value).encoded(data_type)) {
                 fields.push(("value", Json::Text(text)));
             }
             Json::Object(java_order(fields))
@@ -1065,23 +1116,21 @@ pub fn write_json<W: Write>(mut output: W, document: &RawDocument) -> Result<()>
     output.write_all(out.as_bytes()).map_err(Error::from)
 }
 
-fn json_dataset(dataset: &RawDataset) -> Json {
+fn json_dataset<'a>(dataset: &'a RawDataset) -> Json<'a> {
     let columns = dataset
         .columns
         .iter()
         .enumerate()
         .map(|(index, (id, wire))| {
-            let data_type = wire.to_string();
+            let data_type = wire.as_str();
             Json::Object(java_order(vec![
-                ("id", Json::Text(id.clone())),
-                ("type", Json::Text(wire_type(&data_type))),
+                ("id", Json::Text(id.as_str().into())),
+                ("type", Json::Text(wire_type(data_type).into())),
                 (
                     "size",
-                    Json::Text(column_size(
-                        &dataset.column_sizes,
-                        index,
-                        default_size(&data_type),
-                    )),
+                    Json::Text(
+                        column_size(&dataset.column_sizes, index, default_size(data_type)).into(),
+                    ),
                 ),
             ]))
         })
@@ -1091,48 +1140,46 @@ fn json_dataset(dataset: &RawDataset) -> Json {
         .iter()
         .enumerate()
         .map(|(index, (id, wire, value))| {
-            let data_type = wire.to_string();
+            let data_type = wire.as_str();
             let mut fields = vec![
-                ("id", Json::Text(id.clone())),
-                ("type", Json::Text(wire_type(&data_type))),
+                ("id", Json::Text(id.as_str().into())),
+                ("type", Json::Text(wire_type(data_type).into())),
                 (
                     "size",
-                    Json::Text(column_size(
-                        &dataset.const_column_sizes,
-                        index,
-                        default_size(&data_type),
-                    )),
+                    Json::Text(
+                        column_size(&dataset.const_column_sizes, index, default_size(data_type))
+                            .into(),
+                    ),
                 ),
             ];
-            if let Some(text) = const_text(&data_type, &Cell::of(value)) {
+            if let Some(text) = const_text(data_type, Cell::of(value)) {
                 fields.push(("value", Json::Text(text)));
             }
             Json::Object(java_order(fields))
         })
         .collect::<Vec<_>>();
-    let json_row = |code: &str, values: &[(String, RawValue)], original: bool| {
-        let mut fields = vec![("_RowType_".to_owned(), Json::Text(code.to_owned()))];
-        for (id, wire) in &dataset.columns {
-            let data_type = wire.to_string();
-            let raw = crate::raw_get(values, id);
+    let json_row = |code: &'static str, values: Values<'a>, original: bool| {
+        let mut fields = Vec::with_capacity(dataset.columns.len() + 1);
+        fields.push(("_RowType_", Json::Text(code.into())));
+        for (id, data_type, raw) in values.cells(dataset) {
             // An original row writes only the cells it has.
             if original && matches!(raw, RawValue::Missing) {
                 continue;
             }
-            if let Some(text) = scalar_text(&data_type, &Cell::of(raw).encoded(&data_type)) {
-                fields.push((id.clone(), Json::Text(text)));
+            if let Some(text) = scalar_text(data_type, Cell::of(raw).encoded(data_type)) {
+                fields.push((id, Json::Text(text)));
             }
         }
-        Json::Row(java_order(fields))
+        Json::Object(java_order(fields))
     };
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(dataset.rows.len());
     for row in driver_rows(dataset) {
-        rows.push(json_row(row_code(row.row_type), &row.values, false));
-        if let Some(original) = &row.original {
+        rows.push(json_row(row_code(row.row_type), row.values, false));
+        if let Some(original) = row.original {
             rows.push(json_row("O", original, true));
         }
     }
-    let mut fields = vec![("id", Json::Text(dataset.id.clone()))];
+    let mut fields = vec![("id", Json::Text(dataset.id.as_str().into()))];
     if !constants.is_empty() || !columns.is_empty() {
         let mut info = Vec::new();
         if !constants.is_empty() {
@@ -1178,18 +1225,18 @@ pub fn write_ssv<W: Write>(mut output: W, document: &RawDocument, xplatform: boo
     record(&mut out, "SSV:UTF-8");
     for (index, (id, value)) in document.parameters.iter().enumerate() {
         check_ssv(id)?;
-        let data_type = parameter_type(document, index);
-        let mut text = format!("{id}:{}", wire_type(&data_type));
+        let data_type = &parameter_type(document, index);
+        let mut text = format!("{id}:{}", wire_type(data_type));
         let mut cell = Cell::of(value);
         if cell != Cell::Missing {
-            if cell == Cell::Null && is_blob(&data_type) {
+            if cell == Cell::Null && is_blob(data_type) {
                 // The drivers write a null BLOB variable as an empty value.
-                cell = Cell::Value(String::new());
+                cell = Cell::Value("".into());
             }
             text.push('=');
             text.push_str(&ssv_typed_cell(
-                &data_type,
-                cell.encoded(&data_type),
+                data_type,
+                cell.encoded(data_type),
                 xplatform,
             )?);
         }
@@ -1202,17 +1249,17 @@ pub fn write_ssv<W: Write>(mut output: W, document: &RawDocument, xplatform: boo
             let mut fields = vec!["_Const_".to_owned()];
             for (position, (id, wire, value)) in dataset.const_columns.iter().enumerate() {
                 check_ssv(id)?;
-                let data_type = wire.to_string();
+                let data_type = wire.as_str();
                 let size = column_size(
                     &dataset.const_column_sizes,
                     position,
-                    ssv_default_size(&data_type),
+                    ssv_default_size(data_type),
                 );
-                let mut field = format!("{id}:{}({size})", wire_type(&data_type));
+                let mut field = format!("{id}:{}({size})", wire_type(data_type));
                 let cell = Cell::of(value);
                 if cell != Cell::Missing {
                     // A constant has no null marker: null is an empty value.
-                    let text = const_text(&data_type, &cell).unwrap_or_default();
+                    let text = const_text(data_type, cell).unwrap_or_default();
                     check_ssv(&text)?;
                     field.push('=');
                     field.push_str(&text);
@@ -1230,28 +1277,22 @@ pub fn write_ssv<W: Write>(mut output: W, document: &RawDocument, xplatform: boo
         let mut fields = vec!["_RowType_".to_owned()];
         for (position, (id, wire)) in dataset.columns.iter().enumerate() {
             check_ssv(id)?;
-            let data_type = wire.to_string();
-            let size = column_size(
-                &dataset.column_sizes,
-                position,
-                ssv_default_size(&data_type),
-            );
-            fields.push(format!("{id}:{}({size})", wire_type(&data_type)));
+            let data_type = wire.as_str();
+            let size = column_size(&dataset.column_sizes, position, ssv_default_size(data_type));
+            fields.push(format!("{id}:{}({size})", wire_type(data_type)));
         }
         record(&mut out, &fields.join(&UNIT.to_string()));
         for row in driver_rows(dataset) {
-            record(
+            ssv_row(
                 &mut out,
-                &ssv_row(
-                    dataset,
-                    row_code(row.row_type),
-                    &row.values,
-                    xplatform,
-                    false,
-                )?,
-            );
-            if let Some(original) = &row.original {
-                record(&mut out, &ssv_row(dataset, "O", original, xplatform, true)?);
+                dataset,
+                row_code(row.row_type),
+                row.values,
+                xplatform,
+                false,
+            )?;
+            if let Some(original) = row.original {
+                ssv_row(&mut out, dataset, "O", original, xplatform, true)?;
             }
         }
         if !xplatform || index + 1 < document.datasets.len() {
@@ -1265,37 +1306,35 @@ pub fn write_ssv<W: Write>(mut output: W, document: &RawDocument, xplatform: boo
 }
 
 fn ssv_row(
+    out: &mut String,
     dataset: &RawDataset,
     code: &str,
-    values: &[(String, RawValue)],
+    values: Values<'_>,
     xplatform: bool,
     original: bool,
-) -> Result<String> {
-    let mut fields = vec![code.to_owned()];
-    for (id, wire) in &dataset.columns {
-        let data_type = wire.to_string();
-        let cell = Cell::of(crate::raw_get(values, id)).encoded(&data_type);
+) -> Result<()> {
+    out.push_str(code);
+    for (_, data_type, raw) in values.cells(dataset) {
+        let cell = Cell::of(raw).encoded(data_type);
         // An original row keeps no BOOLEAN default.
-        let typed = if original {
-            "STRING"
-        } else {
-            data_type.as_str()
-        };
-        fields.push(ssv_typed_cell(typed, cell, xplatform)?);
+        let typed = if original { "STRING" } else { data_type };
+        out.push(UNIT);
+        out.push_str(&ssv_typed_cell(typed, cell, xplatform)?);
     }
-    Ok(fields.join(&UNIT.to_string()))
+    out.push(RECORD);
+    Ok(())
 }
 
 /// An SSV field; an unset BOOLEAN is written as 0, as the drivers hold it as false.
-fn ssv_typed_cell(data_type: &str, cell: Cell, xplatform: bool) -> Result<String> {
+fn ssv_typed_cell<'a>(data_type: &str, cell: Cell<'a>, xplatform: bool) -> Result<Cow<'a, str>> {
     match cell {
         Cell::Value(text) => {
             check_ssv(&text)?;
             Ok(text)
         }
-        _ if type_name(data_type) == "BOOLEAN" => Ok("0".to_owned()),
-        _ if xplatform => Ok(String::new()),
-        _ => Ok("\u{3}".to_owned()),
+        _ if data_type == "BOOLEAN" => Ok("0".into()),
+        _ if xplatform => Ok("".into()),
+        _ => Ok("\u{3}".into()),
     }
 }
 
@@ -1384,10 +1423,10 @@ pub fn write_binary<W: Write>(mut output: W, document: &RawDocument) -> Result<(
                 .map_err(|_| encode_error("too many PlatformBinary variables"))?,
         );
         for (index, (id, value)) in document.parameters.iter().enumerate() {
-            let data_type = parameter_type(document, index);
+            let data_type = &parameter_type(document, index);
             block.short_string(id)?;
-            let cell = primitive_null_as_zero(&data_type, Cell::of(value)).encoded(&data_type);
-            binary_value(&mut block, &data_type, &cell)?;
+            let cell = primitive_null_as_zero(data_type, Cell::of(value)).encoded(data_type);
+            binary_value(&mut block, data_type, &cell)?;
         }
         out.u16(VARIABLE_MARK);
         out.u16(BINARY_VERSION);
@@ -1400,12 +1439,12 @@ pub fn write_binary<W: Write>(mut output: W, document: &RawDocument) -> Result<(
 }
 
 /// A null of a primitive Java type is written as that type's zero.
-fn primitive_null_as_zero(data_type: &str, cell: Cell) -> Cell {
+fn primitive_null_as_zero<'a>(data_type: &str, cell: Cell<'a>) -> Cell<'a> {
     match (&cell, type_name(data_type).as_str()) {
         (
             Cell::Null | Cell::Missing,
             "SHORT" | "USHORT" | "INT" | "UINT" | "LONG" | "ULONG" | "BOOLEAN" | "FLOAT" | "DOUBLE",
-        ) => Cell::Value("0".to_owned()),
+        ) => Cell::Value("0".into()),
         _ => cell,
     }
 }
@@ -1419,22 +1458,21 @@ fn write_binary_dataset(out: &mut BinaryOut, dataset: &RawDataset) -> Result<()>
             .map_err(|_| encode_error("too many PlatformBinary constants"))?,
     );
     for (id, wire, value) in &dataset.const_columns {
-        let data_type = wire.to_string();
+        let data_type = wire.as_str();
         constants.short_string(id)?;
         // PlatformBinary writes a constant converted to the column type; an
         // empty value converts like any other lexical.
-        let cell = primitive_null_as_zero(&data_type, Cell::of(value));
-        let cell = if is_text(&data_type) {
+        let cell = primitive_null_as_zero(data_type, Cell::of(value));
+        let cell = if is_text(data_type) {
             cell
         } else {
             match cell {
-                Cell::Value(text) if text.is_empty() => {
-                    encode_value(&type_name(&data_type), "").map_or(Cell::Null, Cell::Value)
-                }
-                other => other.encoded(&data_type),
+                Cell::Value(text) if text.is_empty() => encode_value(&type_name(data_type), "")
+                    .map_or(Cell::Null, |v| Cell::Value(v.into())),
+                other => other.encoded(data_type),
             }
         };
-        binary_value(&mut constants, &data_type, &cell)?;
+        binary_value(&mut constants, data_type, &cell)?;
     }
     header.u16(VARIABLE_MARK);
     header.u16(BINARY_VERSION);
@@ -1444,10 +1482,10 @@ fn write_binary_dataset(out: &mut BinaryOut, dataset: &RawDataset) -> Result<()>
             .map_err(|_| encode_error("too many PlatformBinary columns"))?,
     );
     for (index, (id, wire)) in dataset.columns.iter().enumerate() {
-        let data_type = wire.to_string();
+        let data_type = wire.as_str();
         header.short_string(id)?;
-        header.u16(binary_column_code(&data_type));
-        let size = column_size(&dataset.column_sizes, index, default_size(&data_type));
+        header.u16(binary_column_code(data_type));
+        let size = column_size(&dataset.column_sizes, index, default_size(data_type));
         header.u16(size.parse::<u16>().unwrap_or(0));
         let (property, sum_text) = dataset
             .column_meta
@@ -1472,14 +1510,9 @@ fn write_binary_dataset(out: &mut BinaryOut, dataset: &RawDataset) -> Result<()>
             RowType::Delete => 8,
             _ => 1,
         });
-        binary_cells(&mut body, dataset, &row)?;
-        if let Some(original) = &row.original {
-            let original = Row {
-                row_type: RowType::Original,
-                values: original.clone(),
-                original: None,
-            };
-            binary_cells(&mut body, dataset, &original)?;
+        binary_cells(&mut body, dataset, row.values)?;
+        if let Some(original) = row.original {
+            binary_cells(&mut body, dataset, original)?;
         }
         out.block(body)?;
     }
@@ -1487,14 +1520,18 @@ fn write_binary_dataset(out: &mut BinaryOut, dataset: &RawDataset) -> Result<()>
     Ok(())
 }
 
-fn binary_cells(out: &mut BinaryOut, dataset: &RawDataset, row: &Row) -> Result<()> {
+fn binary_cells(out: &mut BinaryOut, dataset: &RawDataset, values: Values<'_>) -> Result<()> {
     out.u16(
         u16::try_from(dataset.columns.len())
             .map_err(|_| encode_error("too many PlatformBinary columns"))?,
     );
-    for (id, wire) in &dataset.columns {
-        let data_type = wire.to_string();
-        binary_value(out, &data_type, &row.get(id).encoded(&data_type))?;
+    for (_, data_type, value) in values.cells(dataset) {
+        if let ("BLOB", RawValue::Bytes(bytes)) = (data_type, value) {
+            out.u16(26);
+            out.bytes(bytes)?;
+        } else {
+            binary_value(out, data_type, &Cell::of(value).encoded(data_type))?;
+        }
     }
     Ok(())
 }
@@ -1518,8 +1555,7 @@ fn binary_value(out: &mut BinaryOut, data_type: &str, cell: &Cell) -> Result<()>
         out.u16(0);
         return Ok(());
     };
-    let name = type_name(data_type);
-    match name.as_str() {
+    match data_type {
         "STRING" | "CHAR" | "UNDEFINED" | "DATASET" | "INVALID" => {
             out.u16(21);
             out.bytes(lexical.as_bytes())
@@ -1545,10 +1581,10 @@ fn binary_value(out: &mut BinaryOut, data_type: &str, cell: &Cell) -> Result<()>
             Ok(())
         }
         "DATE" | "TIME" | "DATETIME" => {
-            let millis = epoch_millis(lexical, &name).ok_or_else(|| {
+            let millis = epoch_millis(lexical, data_type).ok_or_else(|| {
                 encode_error(format!(
                     "invalid PlatformBinary {} {lexical:?}",
-                    name.to_ascii_lowercase()
+                    data_type.to_ascii_lowercase()
                 ))
             })?;
             out.u16(41);
@@ -1573,7 +1609,7 @@ fn binary_value(out: &mut BinaryOut, data_type: &str, cell: &Cell) -> Result<()>
 }
 
 fn binary_integer(text: &str) -> Option<i64> {
-    let text = text.trim().replace(',', "");
+    let text = without_commas(text.trim());
     match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         Some(hex) => i64::from_str_radix(hex, 16).ok(),
         None => text.parse().ok(),
@@ -1594,6 +1630,76 @@ fn parse_java_double(text: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_rows_preserve_sparse_updates_and_column_order() {
+        use crate::{RawRow, WireType};
+
+        let old = RawValue::Text("old".into());
+        let base = vec![("a".into(), old.clone()), ("b".into(), old.clone())];
+        let dataset = RawDataset {
+            id: "rows".into(),
+            columns: vec![
+                ("a".into(), WireType::String),
+                ("b".into(), WireType::String),
+            ],
+            column_sizes: vec![],
+            column_meta: vec![],
+            const_columns: vec![],
+            const_column_sizes: vec![],
+            rows: vec![
+                RawRow {
+                    row_type: RowType::Delete,
+                    values: vec![("b".into(), RawValue::Null), ("a".into(), old.clone())],
+                    original: None,
+                },
+                RawRow {
+                    row_type: RowType::Update,
+                    values: vec![
+                        ("a".into(), RawValue::Null),
+                        ("a".into(), RawValue::Missing),
+                    ],
+                    original: Some(base),
+                },
+            ],
+        };
+        let mut rows = driver_rows(&dataset);
+        let update = rows.next().unwrap();
+        let cells = |values: Values<'_>| {
+            values
+                .cells(&dataset)
+                .map(|(_, _, v)| v.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cells(update.values), [RawValue::Missing, old.clone()]);
+        assert_eq!(cells(update.original.unwrap()), [old.clone(), old.clone()]);
+        assert_eq!(cells(rows.next().unwrap().values), [old, RawValue::Null]);
+    }
+
+    #[test]
+    fn binary_blob_bytes_match_base64_text() {
+        let bytes = vec![0, 1, 255];
+        let mut document = RawDocument::default();
+        document.datasets.push(RawDataset {
+            id: "rows".into(),
+            columns: vec![("blob".into(), crate::WireType::Blob)],
+            column_sizes: vec![],
+            column_meta: vec![],
+            const_columns: vec![],
+            const_column_sizes: vec![],
+            rows: vec![crate::RawRow {
+                row_type: RowType::Normal,
+                values: vec![("blob".into(), RawValue::Text(STANDARD.encode(&bytes)))],
+                original: None,
+            }],
+        });
+        let mut expected = Vec::new();
+        write_binary(&mut expected, &document).unwrap();
+        document.datasets[0].rows[0].values[0].1 = RawValue::Bytes(bytes);
+        let mut actual = Vec::new();
+        write_binary(&mut actual, &document).unwrap();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn converts_scalars_as_the_driver_does() {
@@ -1637,6 +1743,13 @@ mod tests {
         assert_eq!(decode("BLOB", "!"), None);
         assert_eq!(format_epoch(86_400_000.0, "DATE"), "19700102");
         assert_eq!(epoch_millis("19700102", "DATE"), Some(86_400_000));
+    }
+
+    #[test]
+    fn json_escapes_preserve_adjacent_utf8() {
+        let mut out = String::new();
+        write_json_string(&mut out, "한/글\u{200a}\n\"😀");
+        assert_eq!(out, r#""한\/글\u200A\n\"😀""#);
     }
 
     #[test]

@@ -19,9 +19,9 @@ pub enum WireType {
     Boolean,
 }
 
-impl fmt::Display for WireType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl WireType {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
             Self::String => "STRING",
             Self::Int => "INT",
             Self::Long => "LONG",
@@ -34,7 +34,13 @@ impl fmt::Display for WireType {
             Self::DateTime => "DATETIME",
             Self::Blob => "BLOB",
             Self::Boolean => "BOOLEAN",
-        })
+        }
+    }
+}
+
+impl fmt::Display for WireType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

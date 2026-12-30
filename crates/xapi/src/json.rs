@@ -15,8 +15,35 @@ pub fn decode_stream<T: XapiRoot, R: Read>(
     strict: bool,
 ) -> Result<T> {
     let mut limited = reader.take(limits.max_document_bytes.saturating_add(1));
-    let mut depth_reader = JsonDepthReader::new(&mut limited, limits.max_depth);
-    let mut deserializer = serde_json::Deserializer::from_reader(&mut depth_reader);
+    let depth_reader = JsonDepthReader {
+        inner: &mut limited,
+        state: JsonDepth::new(limits.max_depth),
+    };
+    let mut deserializer = serde_json::Deserializer::from_reader(depth_reader);
+    let decoder = parse::<T>(&mut deserializer, limits, strict)?;
+    if limited.limit() == 0 {
+        return Err(Error::from(DecodeError::Limit("max_document_bytes")));
+    }
+    decoder.finish()
+}
+
+pub(crate) fn decode_slice<T: XapiRoot>(bytes: &[u8]) -> Result<T> {
+    let limits = crate::Limits::default();
+    if bytes.len() as u64 > limits.max_document_bytes {
+        return Err(Error::from(DecodeError::Limit("max_document_bytes")));
+    }
+    JsonDepth::new(limits.max_depth)
+        .check(bytes)
+        .map_err(|_| Error::from(DecodeError::Limit("max_depth")))?;
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    parse::<T>(&mut deserializer, limits, false)?.finish()
+}
+
+fn parse<'de, T: XapiRoot>(
+    deserializer: impl Deserializer<'de, Error = serde_json::Error>,
+    limits: crate::Limits,
+    strict: bool,
+) -> Result<T::Decoder> {
     let mut decoder = T::decoder(strict, limits);
     deserializer
         .deserialize_any(RootVisitor::<T> {
@@ -31,36 +58,40 @@ pub fn decode_stream<T: XapiRoot, R: Read>(
                 json_error(error)
             }
         })?;
-    if limited.limit() == 0 {
-        return Err(Error::from(DecodeError::Limit("max_document_bytes")));
-    }
-    decoder.finish()
+    Ok(decoder)
 }
 
 struct JsonDepthReader<R> {
     inner: R,
+    state: JsonDepth,
+}
+
+impl<R: Read> Read for JsonDepthReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.state.check(&buffer[..count])?;
+        Ok(count)
+    }
+}
+
+struct JsonDepth {
     max_depth: usize,
     depth: usize,
     in_string: bool,
     escaped: bool,
 }
 
-impl<R> JsonDepthReader<R> {
-    fn new(inner: R, max_depth: usize) -> Self {
+impl JsonDepth {
+    fn new(max_depth: usize) -> Self {
         Self {
-            inner,
             max_depth,
             depth: 0,
             in_string: false,
             escaped: false,
         }
     }
-}
-
-impl<R: Read> Read for JsonDepthReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let count = self.inner.read(buffer)?;
-        for byte in &buffer[..count] {
+    fn check(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        for byte in bytes {
             if self.in_string {
                 if self.escaped {
                     self.escaped = false;
@@ -86,7 +117,7 @@ impl<R: Read> Read for JsonDepthReader<R> {
                 _ => {}
             }
         }
-        Ok(count)
+        Ok(())
     }
 }
 
@@ -173,8 +204,7 @@ impl<'de, T: XapiRoot> Visitor<'de> for ParametersVisitor<'_, T> {
                 return Err(de::Error::custom("duplicate JSON object key"));
             }
             let raw: Box<RawValue> = map.next_value()?;
-            let value = raw_scalar(&raw, self.limits).map_err(de::Error::custom)?;
-            drop(raw);
+            let value = raw_scalar(raw, self.limits).map_err(de::Error::custom)?;
             let value = optimize_for::<T>(value, parameter_wire::<T>(&id), self.limits)
                 .map_err(de::Error::custom)?;
             self.decoder
@@ -238,7 +268,7 @@ impl<'de, T: XapiRoot> Visitor<'de> for ParameterItemVisitor<'_, T> {
         }
         let id = id.ok_or_else(|| de::Error::custom("parameter id is required"))?;
         let value = value
-            .map(|raw| raw_scalar(&raw, self.limits).map_err(de::Error::custom))
+            .map(|raw| raw_scalar(raw, self.limits).map_err(de::Error::custom))
             .transpose()?
             .unwrap_or(XValue::Missing);
         let value = optimize_for::<T>(value, parameter_wire::<T>(&id), self.limits)
@@ -349,13 +379,13 @@ impl<'de, T: XapiRoot> Visitor<'de> for DatasetVisitor<'_, T> {
                     self.const_columns = info.const_columns;
                 }
                 "rows" => {
-                    if let Some(id) = self.id.clone() {
+                    if let Some(id) = self.id.as_deref() {
                         map.next_value_seed(RowsDispatchSeed::<T> {
                             decoder: self.decoder,
                             dataset: id,
-                            columns: self.columns.clone(),
+                            columns: &self.columns,
                             has_blob: self.columns.iter().any(|(_, wire)| *wire == WireType::Blob)
-                                || T::dataset_has_blob(self.id.as_deref().unwrap_or_default()),
+                                || T::dataset_has_blob(id),
                             limits: self.limits,
                         })?;
                     } else {
@@ -375,7 +405,8 @@ impl<'de, T: XapiRoot> Visitor<'de> for DatasetVisitor<'_, T> {
         if !self.begun {
             self.decoder.dataset_begin(&id).map_err(de::Error::custom)?;
         }
-        let mut all_columns = self.columns.clone();
+        let regular = self.columns.len();
+        let mut all_columns = self.columns;
         all_columns.extend(
             self.const_columns
                 .iter()
@@ -389,10 +420,14 @@ impl<'de, T: XapiRoot> Visitor<'de> for DatasetVisitor<'_, T> {
                 .dataset_const_column(&id, column, *wire, value)
                 .map_err(de::Error::custom)?;
         }
-        let has_blob = self.columns.iter().any(|(_, wire)| *wire == WireType::Blob)
-            || T::dataset_has_blob(&id);
+        if self.rows.is_empty() {
+            return Ok(());
+        }
+        let columns = &all_columns[..regular];
+        let has_blob =
+            columns.iter().any(|(_, wire)| *wire == WireType::Blob) || T::dataset_has_blob(&id);
         for row in self.rows {
-            let row = optimize_row::<T>(&id, row, &self.columns, has_blob, self.limits)
+            let row = optimize_row::<T>(&id, row, columns, has_blob, self.limits)
                 .map_err(de::Error::custom)?;
             self.decoder
                 .dataset_row(&id, row)
@@ -637,7 +672,7 @@ impl<'de> Visitor<'de> for ConstColumnItemVisitor {
                 }
                 "value" => {
                     let raw: Box<RawValue> = map.next_value()?;
-                    raw_value = Some(raw_scalar(&raw, self.limits).map_err(de::Error::custom)?);
+                    raw_value = Some(raw_scalar(raw, self.limits).map_err(de::Error::custom)?);
                 }
                 _ => {
                     let _: IgnoredAny = map.next_value()?;
@@ -713,8 +748,8 @@ struct RowsSeed {
 
 struct RowsDispatchSeed<'a, T: XapiRoot> {
     decoder: &'a mut T::Decoder,
-    dataset: String,
-    columns: Vec<(String, WireType)>,
+    dataset: &'a str,
+    columns: &'a [(String, WireType)],
     has_blob: bool,
     limits: crate::Limits,
 }
@@ -740,8 +775,8 @@ impl<'de, T: XapiRoot> DeserializeSeed<'de> for RowsDispatchSeed<'_, T> {
 
 struct RowsDispatchVisitor<'a, T: XapiRoot> {
     decoder: &'a mut T::Decoder,
-    dataset: String,
-    columns: Vec<(String, WireType)>,
+    dataset: &'a str,
+    columns: &'a [(String, WireType)],
     has_blob: bool,
     limits: crate::Limits,
     count: usize,
@@ -759,14 +794,9 @@ impl<'de, T: XapiRoot> Visitor<'de> for RowsDispatchVisitor<'_, T> {
         while let Some(row) = seq.next_element_seed(RowSeed {
             limits: self.limits,
         })? {
-            let row = optimize_row::<T>(
-                &self.dataset,
-                row,
-                &self.columns,
-                self.has_blob,
-                self.limits,
-            )
-            .map_err(de::Error::custom)?;
+            let row =
+                optimize_row::<T>(self.dataset, row, self.columns, self.has_blob, self.limits)
+                    .map_err(de::Error::custom)?;
             if row.row_type == RowType::Original {
                 let Some(current) = self.pending.as_mut() else {
                     return Err(de::Error::custom(
@@ -780,7 +810,7 @@ impl<'de, T: XapiRoot> Visitor<'de> for RowsDispatchVisitor<'_, T> {
             } else {
                 if let Some(current) = self.pending.take() {
                     self.decoder
-                        .dataset_row(&self.dataset, current)
+                        .dataset_row(self.dataset, current)
                         .map_err(de::Error::custom)?;
                 }
                 self.count += 1;
@@ -792,7 +822,7 @@ impl<'de, T: XapiRoot> Visitor<'de> for RowsDispatchVisitor<'_, T> {
         }
         if let Some(current) = self.pending.take() {
             self.decoder
-                .dataset_row(&self.dataset, current)
+                .dataset_row(self.dataset, current)
                 .map_err(de::Error::custom)?;
         }
         Ok(())
@@ -905,12 +935,12 @@ impl<'de> Visitor<'de> for RowVisitor {
             match key.as_str() {
                 "_RowType_" => {
                     let row_type = map.next_value::<String>()?;
-                    self.kind = match row_type.to_ascii_uppercase().as_str() {
-                        "N" => RowType::Normal,
-                        "I" => RowType::Insert,
-                        "U" => RowType::Update,
-                        "D" => RowType::Delete,
-                        "O" => RowType::Original,
+                    self.kind = match row_type.as_str() {
+                        "N" | "n" => RowType::Normal,
+                        "I" | "i" => RowType::Insert,
+                        "U" | "u" => RowType::Update,
+                        "D" | "d" => RowType::Delete,
+                        "O" | "o" => RowType::Original,
                         _ => return Err(de::Error::custom("invalid JSON row type")),
                     };
                 }
@@ -941,7 +971,7 @@ impl<'de> Visitor<'de> for RowVisitor {
                     let raw: Box<RawValue> = map.next_value()?;
                     self.values.push((
                         key,
-                        raw_scalar(&raw, self.limits).map_err(de::Error::custom)?,
+                        raw_scalar(raw, self.limits).map_err(de::Error::custom)?,
                     ));
                 }
             }
@@ -987,18 +1017,19 @@ impl<'de> Visitor<'de> for RowValuesVisitor {
             let raw: Box<RawValue> = map.next_value()?;
             values.push((
                 key,
-                raw_scalar(&raw, self.limits).map_err(de::Error::custom)?,
+                raw_scalar(raw, self.limits).map_err(de::Error::custom)?,
             ));
         }
         Ok(values)
     }
 }
 
-fn raw_scalar(raw: &RawValue, limits: crate::Limits) -> Result<XValue> {
+fn raw_scalar(raw: Box<RawValue>, limits: crate::Limits) -> Result<XValue> {
     if raw.get().len() > limits.max_scalar_bytes {
         return Err(Error::from(DecodeError::Limit("max_scalar_bytes")));
     }
-    scalar(raw.get())
+    let text: Box<str> = raw.into();
+    scalar(text.into_string())
 }
 
 fn parameter_wire<T: XapiRoot>(id: &str) -> Option<WireType> {
@@ -1019,24 +1050,13 @@ fn optimize_row<T: XapiRoot>(
     if !has_blob {
         return Ok(row);
     }
-    for (id, value) in &mut row.values {
-        let wire = columns
-            .iter()
-            .find(|(column, _)| column == id)
-            .map(|(_, wire)| *wire)
-            .or_else(|| T::dataset_wire(dataset, id));
-        let current = std::mem::replace(value, XValue::Missing);
-        *value = optimize_for::<T>(current, wire, limits)?;
-    }
-    if let Some(original) = row.original.as_mut() {
-        for (id, value) in original {
-            let wire = columns
-                .iter()
-                .find(|(column, _)| column == id)
-                .map(|(_, wire)| *wire)
-                .or_else(|| T::dataset_wire(dataset, id));
-            let current = std::mem::replace(value, XValue::Missing);
-            *value = optimize_for::<T>(current, wire, limits)?;
+    for fields in std::iter::once(&mut row.values).chain(&mut row.original) {
+        for (index, (id, value)) in fields.iter_mut().enumerate() {
+            let wire = crate::column_wire::<T>(dataset, columns, index, id);
+            if wire == Some(WireType::Blob) {
+                let current = std::mem::replace(value, XValue::Missing);
+                *value = optimize_for::<T>(current, wire, limits)?;
+            }
         }
     }
     Ok(row)
@@ -1060,17 +1080,23 @@ fn parse_wire(value: Option<&str>) -> Result<WireType> {
     }
 }
 
-fn scalar(value: &str) -> Result<XValue> {
+fn scalar(mut value: String) -> Result<XValue> {
     if value == "null" {
         return Ok(XValue::Null);
     }
     if value.starts_with('"') {
-        return serde_json::from_str::<String>(value)
+        if !value.contains('\\') {
+            serde_json::from_str::<&str>(&value).map_err(json_error)?;
+            value.pop();
+            value.remove(0);
+            return Ok(XValue::Text(value));
+        }
+        return serde_json::from_str::<String>(&value)
             .map(XValue::Text)
             .map_err(json_error);
     }
     if value == "true" || value == "false" || value.parse::<serde_json::Number>().is_ok() {
-        return Ok(XValue::Text(value.to_owned()));
+        return Ok(XValue::Text(value));
     }
     Err(Error::from(DecodeError::message(
         "JSON scalar must be string, number, boolean, or null",
