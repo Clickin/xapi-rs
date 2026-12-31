@@ -448,7 +448,7 @@ pub fn from_slice<T: XapiRoot>(bytes: &[u8], format: Format) -> Result<T> {
         Format::NexacroBinary5000 | Format::XPlatformBinary5000 => {
             T::decode_raw(binary::decode_slice(bytes, Limits::default())?)
         }
-        _ => from_reader(bytes, format),
+        _ => xml::decode_slice(bytes),
     }
 }
 

@@ -654,12 +654,11 @@ macro_rules! scalar_lexical_type {
     ($ty:ty) => {
         impl XapiScalar for $ty {
             fn decode_lexical(value: LexicalValue<'_>, _: WireType) -> Result<Self, DecodeError> {
-                <$ty>::new(
-                    value
-                        .as_str()
-                        .ok_or_else(|| DecodeError::message("expected text"))?
-                        .to_owned(),
-                )
+                match value {
+                    LexicalValue::Owned(value) => <$ty>::new(value),
+                    LexicalValue::Borrowed(value) => <$ty>::new(value),
+                    _ => Err(DecodeError::message("expected text")),
+                }
             }
             fn encode_lexical(&self, _: WireType) -> Result<String, EncodeError> {
                 Ok(self.as_str().to_owned())
@@ -674,10 +673,11 @@ scalar_lexical_type!(DateTime);
 
 impl XapiScalar for Decimal {
     fn decode_lexical(value: LexicalValue<'_>, _: WireType) -> Result<Self, DecodeError> {
-        value
-            .as_str()
-            .ok_or_else(|| DecodeError::message("expected decimal text"))?
-            .parse()
+        match value {
+            LexicalValue::Owned(value) => Self::new(value),
+            LexicalValue::Borrowed(value) => Self::new(value),
+            _ => Err(DecodeError::message("expected decimal text")),
+        }
     }
     fn encode_lexical(&self, _: WireType) -> Result<String, EncodeError> {
         Ok(self.0.clone())

@@ -2,292 +2,42 @@ use std::borrow::Cow;
 use std::io::Read;
 
 use quick_xml::{
-    escape::unescape,
+    escape::{resolve_predefined_entity, unescape},
     events::{BytesStart, BytesText, Event},
     Reader, XmlVersion,
 };
 
 use crate::{
-    optimize_raw, DecodeError, Error, Limits, RawDataset, RawDocument, RawRow, RawValue, Result,
-    RowType, WireType, XapiRoot, XapiRootDecoder,
+    optimize_raw, DecodeError, Error, Limits, RawRow, RawValue, Result, RowType, WireType,
+    XapiRoot, XapiRootDecoder,
 };
 
-#[allow(dead_code)]
-pub fn decode_raw<R: Read>(input: R, limits: Limits) -> Result<RawDocument> {
-    let mut reader = Reader::from_reader(std::io::BufReader::new(
-        input.take(limits.max_document_bytes.saturating_add(1)),
-    ));
-    reader.config_mut().trim_text(false);
-    let mut buffer = Vec::new();
-    let mut document = RawDocument::default();
-    let mut rules = DocumentRules::default();
-    let mut dataset: Option<RawDataset> = None;
-    let mut row: Option<RawRow> = None;
-    let mut in_original = false;
-    let mut value_target: Option<(String, bool, bool)> = None;
-    let mut value = String::new();
-    let mut depth = 0usize;
-    loop {
-        let event = reader.read_event_into(&mut buffer);
-        if let Ok(event) = &event {
-            rules.check(event)?;
-        }
-        match event {
-            Ok(Event::Start(start)) => {
-                depth += 1;
-                if depth > limits.max_depth {
-                    return Err(Error::from(DecodeError::Limit("max_depth")));
-                }
-                match start.local_name().as_ref() {
-                    b"Dataset" => {
-                        if document.datasets.len() >= limits.max_datasets {
-                            return Err(Error::from(DecodeError::Limit("max_datasets")));
-                        }
-                        let id = attr(&reader, &start, b"id")?.ok_or_else(|| {
-                            Error::from(DecodeError::message("dataset id is required"))
-                        })?;
-                        dataset = Some(RawDataset {
-                            id,
-                            columns: Vec::new(),
-                            column_sizes: Vec::new(),
-                            column_meta: Vec::new(),
-                            const_columns: Vec::new(),
-                            const_column_sizes: Vec::new(),
-                            rows: Vec::new(),
-                        })
-                    }
-                    b"Row" => {
-                        row = Some(RawRow {
-                            row_type: parse_row_type(attr(&reader, &start, b"type")?.as_deref())?,
-                            values: Vec::new(),
-                            original: None,
-                        })
-                    }
-                    b"OrgRow" => {
-                        if row.is_none() {
-                            return Err(Error::from(DecodeError::message("OrgRow outside Row")));
-                        }
-                        if let Some(current) = row.as_mut() {
-                            current.original = Some(Vec::new());
-                        }
-                        in_original = true;
-                    }
-                    b"Column" if row.is_none() => {
-                        if let Some(current) = dataset.as_mut() {
-                            if current.columns.len() >= limits.max_columns {
-                                return Err(Error::from(DecodeError::Limit("max_columns")));
-                            }
-                            current.columns.push((
-                                attr(&reader, &start, b"id")?.unwrap_or_default(),
-                                parse_wire(attr(&reader, &start, b"type")?.as_deref())?,
-                            ));
-                        }
-                    }
-                    b"ConstColumn" if row.is_none() => {
-                        if let Some(current) = dataset.as_mut() {
-                            if current.columns.len() + current.const_columns.len()
-                                >= limits.max_columns
-                            {
-                                return Err(Error::from(DecodeError::Limit("max_columns")));
-                            }
-                            let id = attr(&reader, &start, b"id")?.unwrap_or_default();
-                            let wire = parse_wire(attr(&reader, &start, b"type")?.as_deref())?;
-                            // The drivers fail on a BLOB constant without a value attribute.
-                            let declared = attr(&reader, &start, b"value")?;
-                            if wire == WireType::Blob && declared.is_none() {
-                                return Err(Error::from(DecodeError::message(
-                                    "BLOB ConstColumn has no value",
-                                )));
-                            }
-                            let value = if is_null(&reader, &start)? {
-                                RawValue::Null
-                            } else if declared.is_none() {
-                                RawValue::Missing
-                            } else {
-                                RawValue::Text(declared.unwrap_or_default())
-                            };
-                            current.const_columns.push((id, wire, value));
-                        }
-                    }
-                    b"Col" if row.is_some() => {
-                        let (id, null) = col_attrs(&reader, &start)?;
-                        value_target = Some((id, true, null))
-                    }
-                    b"Parameter" => {
-                        value.clear();
-                        value_target = Some((
-                            attr(&reader, &start, b"id")?.unwrap_or_default(),
-                            false,
-                            is_null(&reader, &start)?,
-                        ))
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Event::Text(text)) if value_target.is_some() => {
-                append_text(&mut value, &reader, &text)?;
-                if value.len() > limits.max_scalar_bytes {
-                    return Err(Error::from(DecodeError::Limit("max_scalar_bytes")));
-                }
-            }
-            Ok(Event::GeneralRef(reference)) => {
-                let decoded = reference.decode().map_err(|error| {
-                    Error::from(DecodeError::message(format!(
-                        "invalid XML character reference: {error}"
-                    )))
-                })?;
-                if let Some(character) = reference.resolve_char_ref().map_err(|error| {
-                    Error::from(DecodeError::message(format!(
-                        "invalid XML character reference: {error}"
-                    )))
-                })? {
-                    value.push(character);
-                } else {
-                    value.push_str(
-                        unescape(&format!("&{decoded};"))
-                            .map_err(|error| {
-                                Error::from(DecodeError::message(format!(
-                                    "invalid XML entity: {error}"
-                                )))
-                            })?
-                            .as_ref(),
-                    );
-                }
-                if value.len() > limits.max_scalar_bytes {
-                    return Err(Error::from(DecodeError::Limit("max_scalar_bytes")));
-                }
-            }
-            Ok(Event::CData(text)) if value_target.is_some() => {
-                value.push_str(&normalize_line_endings(
-                    std::str::from_utf8(&text).map_err(|error| {
-                        Error::from(DecodeError::message(format!("invalid XML CDATA: {error}")))
-                    })?,
-                ));
-                if value.len() > limits.max_scalar_bytes {
-                    return Err(Error::from(DecodeError::Limit("max_scalar_bytes")));
-                }
-            }
-            Ok(Event::Empty(start)) => match start.local_name().as_ref() {
-                b"Column" if row.is_none() => {
-                    if let Some(current) = dataset.as_mut() {
-                        if current.columns.len() >= limits.max_columns {
-                            return Err(Error::from(DecodeError::Limit("max_columns")));
-                        }
-                        current.columns.push((
-                            attr(&reader, &start, b"id")?.unwrap_or_default(),
-                            parse_wire(attr(&reader, &start, b"type")?.as_deref())?,
-                        ));
-                    }
-                }
-                b"Col" => {
-                    if let Some(current) = row.as_mut() {
-                        let target = if in_original {
-                            current.original.as_mut().unwrap_or(&mut current.values)
-                        } else {
-                            &mut current.values
-                        };
-                        let (id, null) = col_attrs(&reader, &start)?;
-                        target.push((
-                            id,
-                            if null {
-                                RawValue::Null
-                            } else {
-                                RawValue::Text(String::new())
-                            },
-                        ));
-                    }
-                }
-                b"Parameter" => {
-                    let id = attr(&reader, &start, b"id")?
-                        .filter(|id| !id.is_empty())
-                        .ok_or_else(|| {
-                            Error::from(DecodeError::message("parameter id is required"))
-                        })?;
-                    let raw = if is_null(&reader, &start)? {
-                        RawValue::Null
-                    } else {
-                        RawValue::Text(String::new())
-                    };
-                    document.parameters.push((id, raw));
-                }
-                _ => {}
-            },
-            Ok(Event::End(end)) => {
-                match end.local_name().as_ref() {
-                    b"Col" | b"Parameter" => {
-                        if let Some((id, is_col, null)) = value_target.take() {
-                            let raw = if null {
-                                RawValue::Null
-                            } else {
-                                RawValue::Text(std::mem::take(&mut value))
-                            };
-                            if is_col {
-                                if let Some(current) = row.as_mut() {
-                                    let target = if in_original {
-                                        current.original.as_mut().unwrap_or(&mut current.values)
-                                    } else {
-                                        &mut current.values
-                                    };
-                                    target.push((id, raw));
-                                }
-                            } else {
-                                document.parameters.push((id, raw));
-                            }
-                        }
-                    }
-                    b"Row" => {
-                        if let Some(current) = row.take() {
-                            if let Some(current_dataset) = dataset.as_mut() {
-                                if current_dataset.rows.len() >= limits.max_rows {
-                                    return Err(Error::from(DecodeError::Limit("max_rows")));
-                                }
-                                current_dataset.rows.push(current);
-                            }
-                        }
-                    }
-                    b"OrgRow" => in_original = false,
-                    b"Dataset" => {
-                        if let Some(current) = dataset.take() {
-                            document.datasets.push(current);
-                        }
-                    }
-                    _ => {}
-                }
-                depth = depth.saturating_sub(1);
-            }
-            Ok(Event::DocType(_)) => {
-                return Err(Error::from(DecodeError::message(
-                    "DOCTYPE/DTD is not permitted",
-                )))
-            }
-            Ok(Event::Eof) => break,
-            Err(error) => {
-                return Err(Error::from(DecodeError::message(format!(
-                    "malformed XML: {error}"
-                ))))
-            }
-            _ => {}
-        }
-        buffer.clear();
-    }
-    if reader.into_inner().into_inner().limit() == 0 {
-        return Err(Error::from(DecodeError::Limit("max_document_bytes")));
-    }
-    if depth != 0 {
-        return Err(Error::from(DecodeError::message(
-            "malformed XML: unclosed element",
-        )));
-    }
-    rules.finish()?;
-    Ok(document)
+pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: bool) -> Result<T> {
+    parse::<T, _>(
+        std::io::BufReader::new(input.take(limits.max_document_bytes.saturating_add(1))),
+        limits,
+        strict,
+        |r| r.into_inner().limit() == 0,
+    )
 }
 
-pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: bool) -> Result<T> {
-    let mut reader = Reader::from_reader(std::io::BufReader::new(
-        input.take(limits.max_document_bytes.saturating_add(1)),
-    ));
+pub(crate) fn decode_slice<T: XapiRoot>(input: &[u8]) -> Result<T> {
+    let limits = Limits::default();
+    if input.len() as u64 > limits.max_document_bytes {
+        return decode_stream(input, limits, false);
+    }
+    parse::<T, _>(input, limits, false, |_| false)
+}
+
+fn parse<T: XapiRoot, R: std::io::BufRead>(
+    input: R,
+    limits: Limits,
+    strict: bool,
+    exhausted: impl FnOnce(R) -> bool,
+) -> Result<T> {
+    let mut reader = Reader::from_reader(input);
     reader.config_mut().trim_text(false);
-    let mut buffer = Vec::new();
+    let mut buffer = Vec::with_capacity(128);
     let mut decoder = T::decoder(strict, limits);
     let mut rules = DocumentRules::default();
     let mut dataset = None::<String>;
@@ -337,7 +87,7 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                                 Error::from(DecodeError::message("dataset id is required"))
                             })?;
                         decoder.dataset_begin(&id)?;
-                        dataset = Some(id);
+                        dataset = Some(id.into_owned());
                         dataset_columns.clear();
                         dataset_const_columns.clear();
                         columns = 0;
@@ -355,7 +105,7 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                                 )));
                             }
                             dataset_columns.push((
-                                id,
+                                id.into_owned(),
                                 parse_wire(attr(&reader, &start, b"type")?.as_deref())?,
                             ));
                         }
@@ -365,7 +115,9 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                         if columns > limits.max_columns {
                             return Err(Error::from(DecodeError::Limit("max_columns")));
                         }
-                        let id = attr(&reader, &start, b"id")?.unwrap_or_default();
+                        let id = attr(&reader, &start, b"id")?
+                            .unwrap_or_default()
+                            .into_owned();
                         let wire = parse_wire(attr(&reader, &start, b"type")?.as_deref())?;
                         // The drivers fail on a BLOB constant without a value attribute.
                         let declared = attr(&reader, &start, b"value")?;
@@ -387,7 +139,7 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                         let raw = if is_null(&reader, &start)? || declared.is_none() {
                             RawValue::Null
                         } else {
-                            let value = declared.unwrap_or_default();
+                            let value = declared.unwrap_or_default().into_owned();
                             enforce_scalar_limit(&value, limits)?;
                             RawValue::Text(value)
                         };
@@ -415,7 +167,7 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                     }
                     b"Col" if row.is_some() => {
                         let (id, null) = col_attrs(&reader, &start)?;
-                        value_target = Some((id, true, null))
+                        value_target = Some((id.into_owned(), true, null))
                     }
                     b"Parameter" => {
                         value.clear();
@@ -424,7 +176,7 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                             .ok_or_else(|| {
                                 Error::from(DecodeError::message("parameter id is required"))
                             })?;
-                        value_target = Some((id, false, is_null(&reader, &start)?));
+                        value_target = Some((id.into_owned(), false, is_null(&reader, &start)?));
                         parameter_wire = attr(&reader, &start, b"type")?
                             .as_deref()
                             .map(|wire| parse_wire(Some(wire)))
@@ -434,7 +186,7 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                 }
             }
             Ok(Event::Text(text)) if value_target.is_some() => {
-                append_text(&mut value, &reader, &text)?;
+                append_text(&mut value, &text)?;
                 if value.len() > limits.max_scalar_bytes {
                     return Err(Error::from(DecodeError::Limit("max_scalar_bytes")));
                 }
@@ -451,6 +203,8 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                     )))
                 })? {
                     value.push(character);
+                } else if let Some(entity) = resolve_predefined_entity(&decoded) {
+                    value.push_str(entity);
                 } else {
                     value.push_str(
                         unescape(&format!("&{decoded};"))
@@ -467,11 +221,12 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                 }
             }
             Ok(Event::CData(text)) if value_target.is_some() => {
-                value.push_str(&normalize_line_endings(
+                append_normalized(
+                    &mut value,
                     std::str::from_utf8(&text).map_err(|error| {
                         Error::from(DecodeError::message(format!("invalid XML CDATA: {error}")))
                     })?,
-                ));
+                );
                 if value.len() > limits.max_scalar_bytes {
                     return Err(Error::from(DecodeError::Limit("max_scalar_bytes")));
                 }
@@ -557,7 +312,7 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                                 )));
                             }
                             dataset_columns.push((
-                                id,
+                                id.into_owned(),
                                 parse_wire(attr(&reader, &start, b"type")?.as_deref())?,
                             ));
                         }
@@ -567,7 +322,9 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                         if columns > limits.max_columns {
                             return Err(Error::from(DecodeError::Limit("max_columns")));
                         }
-                        let id = attr(&reader, &start, b"id")?.unwrap_or_default();
+                        let id = attr(&reader, &start, b"id")?
+                            .unwrap_or_default()
+                            .into_owned();
                         let wire = parse_wire(attr(&reader, &start, b"type")?.as_deref())?;
                         // The drivers fail on a BLOB constant without a value attribute.
                         let declared = attr(&reader, &start, b"value")?;
@@ -591,7 +348,7 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                         } else if declared.is_none() {
                             RawValue::Missing
                         } else {
-                            let value = declared.unwrap_or_default();
+                            let value = declared.unwrap_or_default().into_owned();
                             enforce_scalar_limit(&value, limits)?;
                             RawValue::Text(value)
                         };
@@ -617,7 +374,7 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
                             let wire = dataset.as_deref().and_then(|name| {
                                 crate::column_wire::<T>(name, &dataset_columns, target.len(), &id)
                             });
-                            target.push((id, optimize_for::<T>(raw, wire, limits)?));
+                            target.push((id.into_owned(), optimize_for::<T>(raw, wire, limits)?));
                         }
                     }
                     _ => {}
@@ -701,7 +458,7 @@ pub fn decode_stream<T: XapiRoot, R: Read>(input: R, limits: Limits, strict: boo
         }
         buffer.clear();
     }
-    if reader.into_inner().into_inner().limit() == 0 {
+    if exhausted(reader.into_inner()) {
         return Err(Error::from(DecodeError::Limit("max_document_bytes")));
     }
     if depth != 0 {
@@ -740,7 +497,15 @@ fn optimize_for<T: XapiRoot>(
 }
 
 fn parse_wire(value: Option<&str>) -> Result<crate::WireType> {
-    match value.unwrap_or("STRING").to_ascii_uppercase().as_str() {
+    let value = value.unwrap_or("STRING");
+    let mut name = [0; "BIGDECIMAL".len()];
+    if value.len() > name.len() {
+        return Ok(WireType::String);
+    }
+    let name = &mut name[..value.len()];
+    name.copy_from_slice(value.as_bytes());
+    name.make_ascii_uppercase();
+    match std::str::from_utf8(name).unwrap_or_default() {
         "STRING" | "STRING(L)" => Ok(crate::WireType::String),
         "INT" => Ok(crate::WireType::Int),
         "LONG" => Ok(crate::WireType::Long),
@@ -757,14 +522,47 @@ fn parse_wire(value: Option<&str>) -> Result<crate::WireType> {
     }
 }
 
-fn col_attrs<R: Read>(
-    reader: &Reader<std::io::BufReader<R>>,
-    start: &BytesStart<'_>,
-) -> Result<(String, bool)> {
+// quick-xml normally allocates a duplicate-key list per element. Check the
+// first few names on the stack, replaying the checked iterator for larger
+// tags and duplicates so errors and their offsets stay identical.
+fn attributes<'a>(
+    start: &'a BytesStart<'_>,
+) -> impl Iterator<
+    Item = std::result::Result<
+        quick_xml::events::attributes::Attribute<'a>,
+        quick_xml::events::attributes::AttrError,
+    >,
+> {
+    let mut iter = start.attributes();
+    iter.with_checks(false);
+    let mut keys = [&[][..]; 4];
+    let mut count = 0;
+    let mut checked = false;
+    std::iter::from_fn(move || {
+        let item = iter.next()?;
+        if !checked {
+            if let Ok(attr) = &item {
+                if count == keys.len() || keys[..count].contains(&attr.key.into_inner()) {
+                    iter = start.attributes();
+                    checked = true;
+                    return iter.nth(count);
+                }
+                keys[count] = attr.key.into_inner();
+                count += 1;
+            }
+        }
+        Some(item)
+    })
+}
+
+fn col_attrs<'a, R: Read>(
+    reader: &Reader<R>,
+    start: &'a BytesStart<'_>,
+) -> Result<(Cow<'a, str>, bool)> {
     let mut id = None;
     let mut null = None;
     let mut is_null = None;
-    for item in start.attributes() {
+    for item in attributes(start) {
         let item = item.map_err(|error| malformed(format!("invalid XML attribute: {error}")))?;
         let key = item.key.local_name();
         let slot = match key.as_ref() {
@@ -776,8 +574,7 @@ fn col_attrs<R: Read>(
         if slot.is_none() {
             *slot = Some(
                 item.decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())
-                    .map_err(|error| malformed(format!("invalid XML attribute value: {error}")))?
-                    .into_owned(),
+                    .map_err(|error| malformed(format!("invalid XML attribute value: {error}")))?,
             );
         }
     }
@@ -787,12 +584,12 @@ fn col_attrs<R: Read>(
     ))
 }
 
-fn attr<R: Read>(
-    reader: &Reader<std::io::BufReader<R>>,
-    start: &BytesStart<'_>,
+fn attr<'a, R: Read>(
+    reader: &Reader<R>,
+    start: &'a BytesStart<'_>,
     key: &[u8],
-) -> Result<Option<String>> {
-    for item in start.attributes().with_checks(true) {
+) -> Result<Option<Cow<'a, str>>> {
+    for item in attributes(start) {
         let item = item.map_err(|error| {
             Error::from(DecodeError::message(format!(
                 "invalid XML attribute: {error}"
@@ -801,7 +598,7 @@ fn attr<R: Read>(
         if item.key.local_name().as_ref() == key {
             return item
                 .decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())
-                .map(|value| Some(value.into_owned()))
+                .map(Some)
                 .map_err(|error| {
                     Error::from(DecodeError::message(format!(
                         "invalid XML attribute value: {error}"
@@ -812,38 +609,29 @@ fn attr<R: Read>(
     Ok(None)
 }
 
-fn is_null<R: Read>(
-    reader: &Reader<std::io::BufReader<R>>,
-    start: &BytesStart<'_>,
-) -> Result<bool> {
+fn is_null<R: Read>(reader: &Reader<R>, start: &BytesStart<'_>) -> Result<bool> {
     Ok(attr(reader, start, b"null")?.as_deref() == Some("true")
         || attr(reader, start, b"isNull")?.as_deref() == Some("true"))
 }
 
-fn append_text<R: Read>(
-    value: &mut String,
-    _reader: &Reader<std::io::BufReader<R>>,
-    text: &BytesText<'_>,
-) -> Result<()> {
+fn append_text(value: &mut String, text: &BytesText<'_>) -> Result<()> {
     let decoded = text
         .decode()
         .map_err(|error| Error::from(DecodeError::message(format!("invalid XML text: {error}"))))?;
-    value.push_str(
-        &unescape(&normalize_line_endings(&decoded)).map_err(|error| {
-            Error::from(DecodeError::message(format!("invalid XML entity: {error}")))
-        })?,
-    );
+    // quick-xml reports references separately as GeneralRef.
+    append_normalized(value, &decoded);
     Ok(())
 }
 
 /// Applies XML line-ending normalization to raw text. Character references are
 /// read separately, so `&#13;` stays a carriage return.
-fn normalize_line_endings(text: &str) -> Cow<'_, str> {
-    if text.contains('\r') {
-        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        Cow::Borrowed(text)
+fn append_normalized(value: &mut String, mut text: &str) {
+    while let Some((head, tail)) = text.split_once('\r') {
+        value.push_str(head);
+        value.push('\n');
+        text = tail.strip_prefix('\n').unwrap_or(tail);
     }
+    value.push_str(text);
 }
 
 /// Document-level rules the event reader leaves to its caller.
@@ -924,14 +712,19 @@ impl DocumentRules {
     }
 
     fn check_prefixes(&mut self, start: &BytesStart<'_>) -> Result<()> {
-        let mut names = vec![start.name().as_ref().to_vec()];
-        for attribute in start.attributes() {
+        let mut names = Vec::new();
+        let name = start.name().into_inner();
+        if name.contains(&b':') {
+            names.push(name);
+        }
+        for attribute in attributes(start) {
             let attribute =
                 attribute.map_err(|error| malformed(format!("invalid XML attribute: {error}")))?;
-            let key = attribute.key.as_ref();
+            let key = attribute.key.into_inner();
             match key.strip_prefix(b"xmlns:") {
                 Some(prefix) => self.prefixes.push((self.depth, prefix.to_vec())),
-                None => names.push(key.to_vec()),
+                None if key.contains(&b':') => names.push(key),
+                None => {}
             }
         }
         for name in &names {
@@ -974,4 +767,26 @@ fn enforce_scalar_limit(value: &str, limits: Limits) -> Result<()> {
         return Err(Error::from(DecodeError::Limit("max_scalar_bytes")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_attribute_checks_match_quick_xml() {
+        for attrs in [
+            "id='a' id='b'",
+            "a='1' b='2' c='3' d='4' e='5' f='6'",
+            "a='1' b='2' c='3' d='4' e='5' b='6'",
+            "id='a' invalid",
+            "a:id='a' b:id='b'",
+        ] {
+            let start = BytesStart::from_content(format!("Col {attrs}"), 3);
+            assert_eq!(
+                attributes(&start).collect::<Vec<_>>(),
+                start.attributes().collect::<Vec<_>>()
+            );
+        }
+    }
 }
