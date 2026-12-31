@@ -1006,8 +1006,8 @@ mod tests {
         };
         let output = String::from_utf8(to_vec(&value, Format::NexacroXml4000).unwrap()).unwrap();
         assert!(output.contains("ColumnInfo"));
-        assert!(output.contains("id"));
-        assert!(output.contains("name"));
+        assert!(output.contains(r#"<Column id="id" type="int" size="10"/>"#));
+        assert!(output.contains(r#"<Column id="name" type="string" size="100"/>"#));
     }
 
     #[test]
@@ -1333,6 +1333,80 @@ mod tests {
         for (format, expected) in cases {
             let encoded = String::from_utf8(to_vec(&value, format).unwrap()).unwrap();
             assert_eq!(encoded, expected, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn declared_sizes_are_metadata_and_do_not_truncate_values() {
+        #[derive(XapiRow)]
+        struct SizedRow {
+            #[xapi(col = "a", wire = "STRING")]
+            a: String,
+            #[xapi(const_col = "region", wire = "STRING", value = "KR", size = 2)]
+            region: String,
+            #[xapi(col = "b", wire = "STRING", size = 255)]
+            b: String,
+        }
+        #[derive(XapiRoot)]
+        struct SizedResponse {
+            #[xapi(dataset = "d")]
+            rows: Vec<Tracked<SizedRow>>,
+        }
+        let text = "한".repeat(512);
+        let value = SizedResponse {
+            rows: vec![Tracked {
+                row_type: RowType::Normal,
+                current: SizedRow {
+                    a: text.clone(),
+                    region: "KR".into(),
+                    b: text.clone(),
+                },
+                original: None,
+            }],
+        };
+        let raw = value.encode_raw().unwrap();
+        assert_eq!(
+            raw.datasets[0].const_columns[0].2,
+            RawValue::Text(value.rows[0].current.region.clone())
+        );
+        assert_eq!(raw.datasets[0].column_sizes, [None, Some("255".into())]);
+        assert_eq!(raw.datasets[0].const_column_sizes, [Some("2".into())]);
+        for format in [
+            Format::XPlatformXml4000,
+            Format::NexacroXml4000,
+            Format::NexacroJson10,
+            Format::XPlatformSsv,
+            Format::NexacroSsv,
+            Format::XPlatformBinary5000,
+            Format::NexacroBinary5000,
+        ] {
+            let bytes = to_vec(&value, format).unwrap();
+            let doc: RawDocument = from_slice(&bytes, format).unwrap();
+            let dataset = &doc.datasets[0];
+            match format {
+                Format::XPlatformBinary5000 | Format::NexacroBinary5000 => {
+                    assert_eq!(
+                        dataset.column_sizes,
+                        [Some("32".into()), Some("255".into())]
+                    );
+                }
+                _ => {
+                    let output = std::str::from_utf8(&bytes).unwrap();
+                    let expected = match format {
+                        Format::NexacroJson10 => r#""size":"255","id":"b""#,
+                        Format::XPlatformSsv | Format::NexacroSsv => "b:string(255)",
+                        _ => r#"id="b" type="string" size="255""#,
+                    };
+                    assert!(output.contains(expected), "{format:?}");
+                }
+            }
+            for id in ["a", "b"] {
+                assert_eq!(
+                    raw_get(&dataset.rows[0].values, id),
+                    &RawValue::Text(text.clone()),
+                    "{format:?}"
+                );
+            }
         }
     }
 

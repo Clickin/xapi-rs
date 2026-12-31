@@ -417,7 +417,7 @@ fn root_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2:
                     return Err(::xapi::Error::from(::xapi::DecodeError::message(concat!("missing dataset: ", #id))));
                 }
             });
-            if let Some(row_ty) = tracked_inner(&element_ty) {
+            let (row_ty, rows) = if let Some(row_ty) = tracked_inner(&element_ty) {
                 dataset_wire_arms.push(quote!(#id => <#row_ty as ::xapi::XapiRow>::schema().fields.iter().find(|field| field.id == column).map(|field| field.wire)));
                 dataset_blob_arms.push(quote!(#id => <#row_ty as ::xapi::XapiRow>::schema().fields.iter().any(|field| field.wire == ::xapi::WireType::Blob)));
                 dataset_const_arms.push(quote!(#id => {
@@ -443,8 +443,9 @@ fn root_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2:
                     self.#field.push(::xapi::Tracked { row_type, current, original });
                 }));
                 decoders.push(quote!(let #field: #ty = match document.datasets.iter().find(|dataset| dataset.id == #id) { Some(dataset) => dataset.rows.iter().map(|raw| { let current = <#row_ty as ::xapi::XapiRow>::decode_raw(&raw.values)?; let original = match raw.original.as_ref() { Some(row) => Some(Box::new(<#row_ty as ::xapi::XapiRow>::decode_raw(row)?)), None => None }; Ok(::xapi::Tracked { row_type: raw.row_type, current, original }) }).collect::<::xapi::Result<Vec<_>>>()?, None => Vec::new() };));
-                encoders.push(quote!(datasets.push(::xapi::RawDataset { id: #id.to_owned(), columns: <#row_ty as ::xapi::XapiRow>::schema().fields.iter().filter(|field| field.const_value.is_none()).map(|field| (field.id.to_owned(), field.wire)).collect(), column_sizes: Vec::new(), column_meta: Vec::new(), const_columns: <#row_ty as ::xapi::XapiRow>::schema().fields.iter().filter_map(|field| field.const_value.map(|value| (field.id.to_owned(), field.wire, ::xapi::RawValue::Text(value.to_owned())))).collect(), const_column_sizes: Vec::new(), rows: self.#field.iter().map(|tracked| Ok(::xapi::RawRow { row_type: tracked.row_type, values: <#row_ty as ::xapi::XapiRow>::encode_raw(&tracked.current)?, original: match tracked.original.as_ref() { Some(original) => Some(<#row_ty as ::xapi::XapiRow>::encode_raw(original)?), None => None } })).collect::<::xapi::Result<Vec<_>>>()? });));
                 stream_datasets.push(quote!(sink.dataset_begin(#id, <#row_ty as ::xapi::XapiRow>::schema().fields)?; for tracked in &self.#field { sink.row(::xapi::RawRow { row_type: tracked.row_type, values: <#row_ty as ::xapi::XapiRow>::encode_raw(&tracked.current)?, original: match tracked.original.as_ref() { Some(original) => Some(<#row_ty as ::xapi::XapiRow>::encode_raw(original)?), None => None } })?; } sink.dataset_end()?;));
+                let rows = quote!(self.#field.iter().map(|tracked| Ok(::xapi::RawRow { row_type: tracked.row_type, values: <#row_ty as ::xapi::XapiRow>::encode_raw(&tracked.current)?, original: match tracked.original.as_ref() { Some(original) => Some(<#row_ty as ::xapi::XapiRow>::encode_raw(original)?), None => None } })).collect::<::xapi::Result<Vec<_>>>()?);
+                (row_ty, rows)
             } else {
                 let row_ty = element_ty;
                 dataset_wire_arms.push(quote!(#id => <#row_ty as ::xapi::XapiRow>::schema().fields.iter().find(|field| field.id == column).map(|field| field.wire)));
@@ -466,9 +467,37 @@ fn root_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2:
                     self.#field.push(row);
                 }));
                 decoders.push(quote!(let #field: #ty = match document.datasets.iter().find(|dataset| dataset.id == #id) { Some(dataset) => dataset.rows.iter().map(|raw| <#row_ty as ::xapi::XapiRow>::decode_raw(&raw.values)).collect::<::xapi::Result<Vec<_>>>()?, None => Vec::new() };));
-                encoders.push(quote!(datasets.push(::xapi::RawDataset { id: #id.to_owned(), columns: <#row_ty as ::xapi::XapiRow>::schema().fields.iter().filter(|field| field.const_value.is_none()).map(|field| (field.id.to_owned(), field.wire)).collect(), column_sizes: Vec::new(), column_meta: Vec::new(), const_columns: <#row_ty as ::xapi::XapiRow>::schema().fields.iter().filter_map(|field| field.const_value.map(|value| (field.id.to_owned(), field.wire, ::xapi::RawValue::Text(value.to_owned())))).collect(), const_column_sizes: Vec::new(), rows: self.#field.iter().map(|row| Ok(::xapi::RawRow { row_type: ::xapi::RowType::Normal, values: <#row_ty as ::xapi::XapiRow>::encode_raw(row)?, original: None })).collect::<::xapi::Result<Vec<_>>>()? });));
                 stream_datasets.push(quote!(sink.dataset_begin(#id, <#row_ty as ::xapi::XapiRow>::schema().fields)?; for row in &self.#field { sink.row(::xapi::RawRow { row_type: ::xapi::RowType::Normal, values: <#row_ty as ::xapi::XapiRow>::encode_raw(row)?, original: None })?; } sink.dataset_end()?;));
-            }
+                let rows = quote!(self.#field.iter().map(|row| Ok(::xapi::RawRow { row_type: ::xapi::RowType::Normal, values: <#row_ty as ::xapi::XapiRow>::encode_raw(row)?, original: None })).collect::<::xapi::Result<Vec<_>>>()?);
+                (row_ty, rows)
+            };
+            encoders.push(quote! {
+                {
+                    let mut dataset = ::xapi::RawDataset {
+                        id: #id.to_owned(),
+                        columns: Vec::new(),
+                        column_sizes: Vec::new(),
+                        column_meta: Vec::new(),
+                        const_columns: Vec::new(),
+                        const_column_sizes: Vec::new(),
+                        rows: #rows,
+                    };
+                    for field in <#row_ty as ::xapi::XapiRow>::schema().fields {
+                        let (sizes, count) = if let Some(value) = field.const_value {
+                            dataset.const_columns.push((field.id.to_owned(), field.wire, ::xapi::RawValue::Text(value.to_owned())));
+                            (&mut dataset.const_column_sizes, dataset.const_columns.len())
+                        } else {
+                            dataset.columns.push((field.id.to_owned(), field.wire));
+                            (&mut dataset.column_sizes, dataset.columns.len())
+                        };
+                        if let Some(size) = field.size {
+                            sizes.resize(count - 1, None);
+                            sizes.push(Some(size.to_string()));
+                        }
+                    }
+                    datasets.push(dataset);
+                }
+            });
         }
     }
     Ok(quote! {
