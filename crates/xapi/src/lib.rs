@@ -305,7 +305,18 @@ pub trait XapiEncodeSink {
     fn end(&mut self) -> Result<()>;
 }
 
+#[doc(hidden)]
+pub struct OrderedDataset<D> {
+    pub fields: &'static [FieldSchema],
+    pub push: fn(&mut D, &mut Vec<RawValue>) -> Result<()>,
+}
+
 pub trait XapiRootDecoder<T>: Sized {
+    #[doc(hidden)]
+    fn ordered_dataset(&self, _dataset: &str) -> Option<OrderedDataset<Self>> {
+        None
+    }
+
     fn unknown_root_member(&mut self, id: &str) -> Result<()> {
         let _ = id;
         Ok(())
@@ -338,6 +349,11 @@ pub trait XapiRootDecoder<T>: Sized {
 }
 
 pub trait XapiRow: Sized + Send + Sync {
+    #[doc(hidden)]
+    fn derived_schema() -> bool {
+        false
+    }
+
     fn schema() -> &'static RowSchema<Self>;
     fn decode_raw(row: &[(String, RawValue)]) -> Result<Self>;
     fn decode_raw_with_limits(row: &[(String, RawValue)], limits: Limits) -> Result<Self> {
@@ -358,6 +374,19 @@ pub trait XapiRow: Sized + Send + Sync {
         limits: Limits,
     ) -> Result<Self> {
         Self::decode_raw_with_options(&row, strict, limits)
+    }
+    #[doc(hidden)]
+    fn decode_ordered(values: &mut Vec<RawValue>, strict: bool, limits: Limits) -> Result<Self>
+    where
+        Self: 'static,
+    {
+        let row = Self::schema()
+            .fields
+            .iter()
+            .zip(values.drain(..))
+            .map(|(field, value)| (field.id.to_owned(), value))
+            .collect();
+        Self::decode_raw_owned(row, strict, limits)
     }
     fn encode_raw(&self) -> Result<Vec<(String, RawValue)>>;
     fn validate_const_column(id: &str, value: &RawValue, limits: Limits) -> Result<()> {
@@ -610,6 +639,40 @@ mod tests {
         let encoded = to_vec(&response, Format::NexacroXml4000).unwrap();
         let again: Response = from_slice(&encoded, Format::XPlatformXml4000).unwrap();
         assert_eq!(again.users[0].name, "Ada");
+    }
+
+    #[test]
+    fn xml_ordered_prefix_falls_back_without_losing_validation() {
+        let decode = |cells: &str, strict| {
+            let xml = format!(
+                r#"<Root><Parameter id="ErrorCode">0</Parameter><Dataset id="users"><Rows>
+                <Row><Col id="id">1</Col><Col id="name">one</Col></Row>
+                <Row>{cells}</Row></Rows></Dataset></Root>"#
+            );
+            from_reader_with_options::<Response, _>(
+                xml.as_bytes(),
+                Format::XPlatformXml4000,
+                Limits::default(),
+                strict,
+            )
+        };
+        let extra = r#"<Col id="id">2</Col><Col id="other"/><Col id="name">two</Col>"#;
+        let value = decode(extra, false).unwrap();
+        assert_eq!(
+            (value.users[1].id, value.users[1].name.as_str()),
+            (2, "two")
+        );
+        assert!(decode(extra, true).is_err());
+        for strict in [false, true] {
+            let duplicate = r#"<Col id="id">2</Col><Col id="id">3</Col><Col id="name"/>"#;
+            assert!(decode(duplicate, strict)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("duplicate column"));
+            assert!(decode(r#"<Col id="id">2</Col>"#, strict).is_err());
+            assert!(decode(r#"<Col id="name">two</Col><Col id="id">2</Col>"#, strict).is_ok());
+        }
     }
 
     #[test]

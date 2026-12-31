@@ -109,6 +109,7 @@ fn row_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2::
     let mut encoders = Vec::new();
     let mut borrowed_slots = Vec::new();
     let mut owned_slots = Vec::new();
+    let mut ordered_slots = Vec::new();
     let mut borrowed_arms = Vec::new();
     let mut owned_arms = Vec::new();
     let mut const_validators = Vec::new();
@@ -191,6 +192,7 @@ fn row_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2::
         let wire = wire_tokens(&wire_name, ty)?;
         let slot = format_ident!("__xapi_slot_{}", field);
         borrowed_slots.push(quote!(let mut #slot: Option<&::xapi::RawValue> = None;));
+        ordered_slots.push(quote!(let mut #slot = __xapi_values.next();));
         owned_slots.push(quote!(let mut #slot: Option<::xapi::RawValue> = None;));
         borrowed_arms.push(quote! {
             #id => {
@@ -314,6 +316,7 @@ fn row_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2::
         }
     };
     Ok(quote! { impl ::xapi::XapiRow for #name {
+        fn derived_schema() -> bool { true }
         fn schema() -> &'static ::xapi::RowSchema<Self> { static FIELDS: &[::xapi::FieldSchema] = &[#(#schemas),*]; static SCHEMA: ::xapi::RowSchema<#name> = ::xapi::RowSchema { fields: FIELDS, marker: ::std::marker::PhantomData }; &SCHEMA }
         fn decode_raw(row: &[(String, ::xapi::RawValue)]) -> ::xapi::Result<Self> { Self::decode_raw_with_options(row, false, ::xapi::Limits::default()) }
         fn decode_raw_with_limits(row: &[(String, ::xapi::RawValue)], limits: ::xapi::Limits) -> ::xapi::Result<Self> { Self::decode_raw_with_options(row, false, limits) }
@@ -323,6 +326,11 @@ fn row_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2::
         }
         fn decode_raw_owned(row: Vec<(String, ::xapi::RawValue)>, strict: bool, limits: ::xapi::Limits) -> ::xapi::Result<Self> {
             #owned_dispatch
+            #(#owned_decoders)* Ok(Self { #(#field_names),* })
+        }
+        fn decode_ordered(values:&mut Vec<::xapi::RawValue>, _strict:bool, limits: ::xapi::Limits) -> ::xapi::Result<Self> {
+            let mut __xapi_values=values.drain(..);
+            #(#ordered_slots)*
             #(#owned_decoders)* Ok(Self { #(#field_names),* })
         }
         fn encode_raw(&self) -> ::xapi::Result<Vec<(String, ::xapi::RawValue)>> { Ok(vec![#(#encoders),*]) }
@@ -344,6 +352,7 @@ fn root_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2:
     let mut parameter_arms = Vec::new();
     let mut dataset_begin_arms = Vec::new();
     let mut dataset_arms = Vec::new();
+    let mut ordered_arms = Vec::new();
     let mut decoder_finish = Vec::new();
     let mut strict_dataset_checks = Vec::new();
     let mut stream_parameters = Vec::new();
@@ -448,6 +457,15 @@ fn root_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2:
                 (row_ty, rows)
             } else {
                 let row_ty = element_ty;
+                ordered_arms.push(quote!(#id if <#row_ty as ::xapi::XapiRow>::derived_schema() => Some(::xapi::OrderedDataset {
+                    fields: <#row_ty as ::xapi::XapiRow>::schema().fields,
+                    push: |decoder, values| {
+                        let row = <#row_ty as ::xapi::XapiRow>::decode_ordered(values, decoder.strict, decoder.limits)
+                            .map_err(|error| error.prepend_path(format!(concat!(stringify!(#name), ".", #id, "[{}]"), decoder.#field.len())))?;
+                        decoder.#field.push(row);
+                        Ok(())
+                    },
+                })));
                 dataset_wire_arms.push(quote!(#id => <#row_ty as ::xapi::XapiRow>::schema().fields.iter().find(|field| field.id == column).map(|field| field.wire)));
                 dataset_blob_arms.push(quote!(#id => <#row_ty as ::xapi::XapiRow>::schema().fields.iter().any(|field| field.wire == ::xapi::WireType::Blob)));
                 dataset_const_arms.push(quote!(#id => {
@@ -531,6 +549,9 @@ fn root_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2:
                         Ok(())
                     }
                 }
+            }
+            fn ordered_dataset(&self,dataset:&str)->Option<::xapi::OrderedDataset<Self>> {
+                match dataset { #(#ordered_arms,)* _ => None }
             }
             fn dataset_row(&mut self, dataset: &str, row: ::xapi::RawRow) -> ::xapi::Result<()> { match dataset { #(#dataset_arms,)* _ => { if self.strict { return Err(::xapi::Error::from(::xapi::DecodeError::message(format!("unknown dataset: {dataset}")))); } } } Ok(()) }
             fn finish(self) -> ::xapi::Result<#name> { #(#strict_dataset_checks)* Ok(#name { #(#decoder_finish),* }) }

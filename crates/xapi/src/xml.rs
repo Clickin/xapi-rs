@@ -29,15 +29,105 @@ pub(crate) fn decode_slice<T: XapiRoot>(input: &[u8]) -> Result<T> {
     parse::<T, _>(input, limits, false, |_| false)
 }
 
+// Keep just the values while IDs form a prefix of the derived schema.
+// On the first mismatch restore the named cells for ordinary dispatch,
+// including duplicate and unknown-column checks in their original order.
+#[derive(Default)]
+struct OrderedCells {
+    fields: &'static [crate::FieldSchema],
+    values: Vec<RawValue>,
+    has_blob: bool,
+}
+
+impl OrderedCells {
+    fn id(&self, id: Cow<'_, str>) -> Cow<'static, str> {
+        match self.fields.get(self.values.len()) {
+            Some(field) if field.id == id => Cow::Borrowed(field.id),
+            _ => Cow::Owned(id.into_owned()),
+        }
+    }
+
+    fn restore(&mut self, row: &mut RawRow) {
+        row.values.extend(
+            self.fields
+                .iter()
+                .zip(self.values.drain(..))
+                .map(|(field, value)| (field.id.to_owned(), value)),
+        );
+        self.fields = &[];
+    }
+
+    fn push<T: XapiRoot>(
+        &mut self,
+        row: &mut RawRow,
+        original: bool,
+        dataset: Option<&str>,
+        columns: &[(String, WireType)],
+        cell: (Cow<'static, str>, RawValue),
+        limits: Limits,
+    ) -> Result<()> {
+        let (id, raw) = cell;
+        if let Some(field) = self
+            .fields
+            .get(self.values.len())
+            .filter(|f| f.id == id && !original)
+        {
+            let wire = if !self.has_blob || columns.is_empty() {
+                Some(field.wire)
+            } else {
+                crate::column_wire::<T>(
+                    dataset.unwrap_or_default(),
+                    columns,
+                    self.values.len(),
+                    &id,
+                )
+            };
+            self.values.push(optimize_for::<T>(raw, wire, limits)?);
+            return Ok(());
+        }
+        if !self.fields.is_empty() {
+            self.restore(row);
+        }
+        let target = if original {
+            row.original.as_mut().unwrap_or(&mut row.values)
+        } else {
+            &mut row.values
+        };
+        let wire =
+            dataset.and_then(|name| crate::column_wire::<T>(name, columns, target.len(), &id));
+        target.push((id.into_owned(), optimize_for::<T>(raw, wire, limits)?));
+        Ok(())
+    }
+}
+
+trait Events {
+    fn next<'a>(&'a mut self, buffer: &'a mut Vec<u8>) -> quick_xml::Result<Event<'a>>;
+}
+
+impl Events for Reader<&[u8]> {
+    fn next<'a>(&'a mut self, _: &'a mut Vec<u8>) -> quick_xml::Result<Event<'a>> {
+        self.read_event()
+    }
+}
+
+impl<R: Read> Events for Reader<std::io::BufReader<R>> {
+    fn next<'a>(&'a mut self, buffer: &'a mut Vec<u8>) -> quick_xml::Result<Event<'a>> {
+        self.read_event_into(buffer)
+    }
+}
+
 fn parse<T: XapiRoot, R: std::io::BufRead>(
     input: R,
     limits: Limits,
     strict: bool,
     exhausted: impl FnOnce(R) -> bool,
-) -> Result<T> {
+) -> Result<T>
+where
+    Reader<R>: Events,
+{
     let mut reader = Reader::from_reader(input);
     reader.config_mut().trim_text(false);
-    let mut buffer = Vec::with_capacity(128);
+    let mut buffer = Vec::new();
     let mut decoder = T::decoder(strict, limits);
     let mut rules = DocumentRules::default();
     let mut dataset = None::<String>;
@@ -45,7 +135,9 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
     let mut dataset_const_columns = Vec::<(String, crate::WireType, RawValue)>::new();
     let mut row = None::<RawRow>;
     let mut in_original = false;
-    let mut value_target = None::<(String, bool, bool)>;
+    let mut value_target = None::<(Cow<'static, str>, bool, bool)>;
+    let mut ordered = OrderedCells::default();
+    let mut plan = None;
     let mut parameter_wire = None::<crate::WireType>;
     let mut value = String::new();
     let mut depth = 0usize;
@@ -53,7 +145,8 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
     let mut columns = 0usize;
     let mut rows = 0usize;
     loop {
-        let event = reader.read_event_into(&mut buffer);
+        let encoding = reader.decoder();
+        let event = reader.next(&mut buffer);
         if let Ok(event) = &event {
             rules.check(event)?;
         }
@@ -81,12 +174,19 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                         if datasets > limits.max_datasets {
                             return Err(Error::from(DecodeError::Limit("max_datasets")));
                         }
-                        let id = attr(&reader, &start, b"id")?
+                        let id = attr(encoding, &start, b"id")?
                             .filter(|id| !id.is_empty())
                             .ok_or_else(|| {
                                 Error::from(DecodeError::message("dataset id is required"))
                             })?;
                         decoder.dataset_begin(&id)?;
+                        if let Some(active) = &mut row {
+                            ordered.restore(active);
+                        }
+                        plan = decoder.ordered_dataset(&id);
+                        ordered.has_blob = plan.as_ref().is_some_and(|plan| {
+                            plan.fields.iter().any(|f| f.wire == WireType::Blob)
+                        });
                         dataset = Some(id.into_owned());
                         dataset_columns.clear();
                         dataset_const_columns.clear();
@@ -98,16 +198,15 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                         if columns > limits.max_columns {
                             return Err(Error::from(DecodeError::Limit("max_columns")));
                         }
-                        if let Some(id) = attr(&reader, &start, b"id")? {
+                        if let Some(id) = attr(encoding, &start, b"id")? {
                             if dataset_columns.iter().any(|(column, _)| column == &id) {
                                 return Err(Error::from(DecodeError::message(
                                     "duplicate XML column id",
                                 )));
                             }
-                            dataset_columns.push((
-                                id.into_owned(),
-                                parse_wire(attr(&reader, &start, b"type")?.as_deref())?,
-                            ));
+                            let wire = parse_wire(attr(encoding, &start, b"type")?.as_deref())?;
+                            ordered.has_blob |= wire == WireType::Blob;
+                            dataset_columns.push((id.into_owned(), wire));
                         }
                     }
                     b"ConstColumn" => {
@@ -115,12 +214,12 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                         if columns > limits.max_columns {
                             return Err(Error::from(DecodeError::Limit("max_columns")));
                         }
-                        let id = attr(&reader, &start, b"id")?
+                        let id = attr(encoding, &start, b"id")?
                             .unwrap_or_default()
                             .into_owned();
-                        let wire = parse_wire(attr(&reader, &start, b"type")?.as_deref())?;
+                        let wire = parse_wire(attr(encoding, &start, b"type")?.as_deref())?;
                         // The drivers fail on a BLOB constant without a value attribute.
-                        let declared = attr(&reader, &start, b"value")?;
+                        let declared = attr(encoding, &start, b"value")?;
                         if wire == WireType::Blob && declared.is_none() {
                             return Err(Error::from(DecodeError::message(
                                 "BLOB ConstColumn has no value",
@@ -135,8 +234,9 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                                 "duplicate XML column id",
                             )));
                         }
+                        ordered.has_blob |= wire == WireType::Blob;
                         dataset_columns.push((id.clone(), wire));
-                        let raw = if is_null(&reader, &start)? || declared.is_none() {
+                        let raw = if is_null(encoding, &start)? || declared.is_none() {
                             RawValue::Null
                         } else {
                             let value = declared.unwrap_or_default().into_owned();
@@ -150,8 +250,10 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                         ));
                     }
                     b"Row" => {
+                        ordered.values.clear();
+                        ordered.fields = plan.as_ref().map_or(&[][..], |p| p.fields);
                         row = Some(RawRow {
-                            row_type: parse_row_type(attr(&reader, &start, b"type")?.as_deref())?,
+                            row_type: parse_row_type(attr(encoding, &start, b"type")?.as_deref())?,
                             values: Vec::new(),
                             original: None,
                         })
@@ -166,18 +268,22 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                         in_original = true;
                     }
                     b"Col" if row.is_some() => {
-                        let (id, null) = col_attrs(&reader, &start)?;
-                        value_target = Some((id.into_owned(), true, null))
+                        let (id, null) = col_attrs(encoding, &start)?;
+                        value_target = Some((ordered.id(id), true, null))
                     }
                     b"Parameter" => {
                         value.clear();
-                        let id = attr(&reader, &start, b"id")?
+                        let id = attr(encoding, &start, b"id")?
                             .filter(|id| !id.is_empty())
                             .ok_or_else(|| {
                                 Error::from(DecodeError::message("parameter id is required"))
                             })?;
-                        value_target = Some((id.into_owned(), false, is_null(&reader, &start)?));
-                        parameter_wire = attr(&reader, &start, b"type")?
+                        value_target = Some((
+                            Cow::Owned(id.into_owned()),
+                            false,
+                            is_null(encoding, &start)?,
+                        ));
+                        parameter_wire = attr(encoding, &start, b"type")?
                             .as_deref()
                             .map(|wire| parse_wire(Some(wire)))
                             .transpose()?;
@@ -246,12 +352,12 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                 }
                 match start.local_name().as_ref() {
                     b"Parameter" => {
-                        let id = attr(&reader, &start, b"id")?
+                        let id = attr(encoding, &start, b"id")?
                             .filter(|id| !id.is_empty())
                             .ok_or_else(|| {
                                 Error::from(DecodeError::message("parameter id is required"))
                             })?;
-                        let declared_wire = attr(&reader, &start, b"type")?;
+                        let declared_wire = attr(encoding, &start, b"type")?;
                         let wire = if let Some(field) = T::schema().fields.iter().find(|field| {
                             field.kind == crate::RootFieldKind::Parameter && field.id == id
                         }) {
@@ -262,7 +368,7 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                                 .map(|wire| parse_wire(Some(wire)))
                                 .transpose()?
                         };
-                        let raw = if is_null(&reader, &start)? {
+                        let raw = if is_null(encoding, &start)? {
                             RawValue::Null
                         } else {
                             RawValue::Text(String::new())
@@ -273,7 +379,7 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                     }
                     b"Row" => {
                         let current = RawRow {
-                            row_type: parse_row_type(attr(&reader, &start, b"type")?.as_deref())?,
+                            row_type: parse_row_type(attr(encoding, &start, b"type")?.as_deref())?,
                             values: Vec::new(),
                             original: None,
                         };
@@ -292,7 +398,7 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                         if datasets > limits.max_datasets {
                             return Err(Error::from(DecodeError::Limit("max_datasets")));
                         }
-                        let id = attr(&reader, &start, b"id")?.ok_or_else(|| {
+                        let id = attr(encoding, &start, b"id")?.ok_or_else(|| {
                             Error::from(DecodeError::message("dataset id is required"))
                         })?;
                         decoder.dataset_begin(&id)?;
@@ -305,16 +411,15 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                         if columns > limits.max_columns {
                             return Err(Error::from(DecodeError::Limit("max_columns")));
                         }
-                        if let Some(id) = attr(&reader, &start, b"id")? {
+                        if let Some(id) = attr(encoding, &start, b"id")? {
                             if dataset_columns.iter().any(|(column, _)| column == &id) {
                                 return Err(Error::from(DecodeError::message(
                                     "duplicate XML column id",
                                 )));
                             }
-                            dataset_columns.push((
-                                id.into_owned(),
-                                parse_wire(attr(&reader, &start, b"type")?.as_deref())?,
-                            ));
+                            let wire = parse_wire(attr(encoding, &start, b"type")?.as_deref())?;
+                            ordered.has_blob |= wire == WireType::Blob;
+                            dataset_columns.push((id.into_owned(), wire));
                         }
                     }
                     b"ConstColumn" => {
@@ -322,12 +427,12 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                         if columns > limits.max_columns {
                             return Err(Error::from(DecodeError::Limit("max_columns")));
                         }
-                        let id = attr(&reader, &start, b"id")?
+                        let id = attr(encoding, &start, b"id")?
                             .unwrap_or_default()
                             .into_owned();
-                        let wire = parse_wire(attr(&reader, &start, b"type")?.as_deref())?;
+                        let wire = parse_wire(attr(encoding, &start, b"type")?.as_deref())?;
                         // The drivers fail on a BLOB constant without a value attribute.
-                        let declared = attr(&reader, &start, b"value")?;
+                        let declared = attr(encoding, &start, b"value")?;
                         if wire == WireType::Blob && declared.is_none() {
                             return Err(Error::from(DecodeError::message(
                                 "BLOB ConstColumn has no value",
@@ -342,8 +447,9 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                                 "duplicate XML column id",
                             )));
                         }
+                        ordered.has_blob |= wire == WireType::Blob;
                         dataset_columns.push((id.clone(), wire));
-                        let raw = if is_null(&reader, &start)? {
+                        let raw = if is_null(encoding, &start)? {
                             RawValue::Null
                         } else if declared.is_none() {
                             RawValue::Missing
@@ -360,21 +466,20 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                     }
                     b"Col" => {
                         if let Some(current) = row.as_mut() {
-                            let (id, null) = col_attrs(&reader, &start)?;
+                            let (id, null) = col_attrs(encoding, &start)?;
                             let raw = if null {
                                 RawValue::Null
                             } else {
                                 RawValue::Text(String::new())
                             };
-                            let target = if in_original {
-                                current.original.as_mut().unwrap_or(&mut current.values)
-                            } else {
-                                &mut current.values
-                            };
-                            let wire = dataset.as_deref().and_then(|name| {
-                                crate::column_wire::<T>(name, &dataset_columns, target.len(), &id)
-                            });
-                            target.push((id.into_owned(), optimize_for::<T>(raw, wire, limits)?));
+                            ordered.push::<T>(
+                                current,
+                                in_original,
+                                dataset.as_deref(),
+                                &dataset_columns,
+                                (ordered.id(id), raw),
+                                limits,
+                            )?;
                         }
                     }
                     _ => {}
@@ -391,20 +496,14 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                             };
                             if is_col {
                                 if let Some(current) = row.as_mut() {
-                                    let target = if in_original {
-                                        current.original.as_mut().unwrap_or(&mut current.values)
-                                    } else {
-                                        &mut current.values
-                                    };
-                                    let wire = dataset.as_deref().and_then(|name| {
-                                        crate::column_wire::<T>(
-                                            name,
-                                            &dataset_columns,
-                                            target.len(),
-                                            &id,
-                                        )
-                                    });
-                                    target.push((id, optimize_for::<T>(raw, wire, limits)?));
+                                    ordered.push::<T>(
+                                        current,
+                                        in_original,
+                                        dataset.as_deref(),
+                                        &dataset_columns,
+                                        (id, raw),
+                                        limits,
+                                    )?;
                                 }
                             } else {
                                 let wire = T::schema()
@@ -427,7 +526,13 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                             if rows > limits.max_rows {
                                 return Err(Error::from(DecodeError::Limit("max_rows")));
                             }
-                            decoder.dataset_row(dataset.as_deref().unwrap_or_default(), current)?;
+                            if let Some(plan) = plan.as_ref().filter(|_| !ordered.fields.is_empty())
+                            {
+                                (plan.push)(&mut decoder, &mut ordered.values)?;
+                            } else {
+                                decoder
+                                    .dataset_row(dataset.as_deref().unwrap_or_default(), current)?;
+                            }
                         }
                     }
                     b"OrgRow" => in_original = false,
@@ -437,6 +542,10 @@ fn parse<T: XapiRoot, R: std::io::BufRead>(
                             decoder.dataset_const_column(dataset_id, column, *wire, value)?;
                         }
                         decoder.dataset_columns(dataset_id, &dataset_columns)?;
+                        if let Some(active) = &mut row {
+                            ordered.restore(active);
+                        }
+                        plan = None;
                         dataset = None;
                     }
                     _ => {}
@@ -555,8 +664,8 @@ fn attributes<'a>(
     })
 }
 
-fn col_attrs<'a, R: Read>(
-    reader: &Reader<R>,
+fn col_attrs<'a>(
+    encoding: quick_xml::encoding::Decoder,
     start: &'a BytesStart<'_>,
 ) -> Result<(Cow<'a, str>, bool)> {
     let mut id = None;
@@ -573,7 +682,7 @@ fn col_attrs<'a, R: Read>(
         };
         if slot.is_none() {
             *slot = Some(
-                item.decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())
+                item.decoded_and_normalized_value(XmlVersion::Implicit1_0, encoding)
                     .map_err(|error| malformed(format!("invalid XML attribute value: {error}")))?,
             );
         }
@@ -584,8 +693,8 @@ fn col_attrs<'a, R: Read>(
     ))
 }
 
-fn attr<'a, R: Read>(
-    reader: &Reader<R>,
+fn attr<'a>(
+    encoding: quick_xml::encoding::Decoder,
     start: &'a BytesStart<'_>,
     key: &[u8],
 ) -> Result<Option<Cow<'a, str>>> {
@@ -597,7 +706,7 @@ fn attr<'a, R: Read>(
         })?;
         if item.key.local_name().as_ref() == key {
             return item
-                .decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())
+                .decoded_and_normalized_value(XmlVersion::Implicit1_0, encoding)
                 .map(Some)
                 .map_err(|error| {
                     Error::from(DecodeError::message(format!(
@@ -609,9 +718,9 @@ fn attr<'a, R: Read>(
     Ok(None)
 }
 
-fn is_null<R: Read>(reader: &Reader<R>, start: &BytesStart<'_>) -> Result<bool> {
-    Ok(attr(reader, start, b"null")?.as_deref() == Some("true")
-        || attr(reader, start, b"isNull")?.as_deref() == Some("true"))
+fn is_null(encoding: quick_xml::encoding::Decoder, start: &BytesStart<'_>) -> Result<bool> {
+    Ok(attr(encoding, start, b"null")?.as_deref() == Some("true")
+        || attr(encoding, start, b"isNull")?.as_deref() == Some("true"))
 }
 
 fn append_text(value: &mut String, text: &BytesText<'_>) -> Result<()> {
