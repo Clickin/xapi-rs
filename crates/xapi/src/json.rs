@@ -792,6 +792,11 @@ impl<'de, T: XapiRoot> Visitor<'de> for RowsDispatchVisitor<'_, T> {
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> std::result::Result<(), A::Error> {
         while let Some(row) = seq.next_element_seed(RowSeed {
+            // Use the previous actual width, so sparse rows do not reserve a whole schema.
+            width: self
+                .pending
+                .as_ref()
+                .map_or(0, |row| row.values.len().min(64)),
             limits: self.limits,
         })? {
             let row =
@@ -858,6 +863,11 @@ impl<'de> Visitor<'de> for RowsVisitor {
     ) -> std::result::Result<Vec<RawRow>, A::Error> {
         let mut rows = Vec::new();
         while let Some(row) = seq.next_element_seed(RowSeed {
+            // Use the previous actual width, so sparse rows do not reserve a whole schema.
+            width: self
+                .pending
+                .as_ref()
+                .map_or(0, |row| row.values.len().min(64)),
             limits: self.limits,
         })? {
             if row.row_type == RowType::Original {
@@ -888,6 +898,7 @@ impl<'de> Visitor<'de> for RowsVisitor {
     }
 }
 struct RowSeed {
+    width: usize,
     limits: crate::Limits,
 }
 impl<'de> DeserializeSeed<'de> for RowSeed {
@@ -899,7 +910,7 @@ impl<'de> DeserializeSeed<'de> for RowSeed {
         deserializer.deserialize_map(RowVisitor {
             limits: self.limits,
             kind: RowType::Normal,
-            values: Vec::new(),
+            values: Vec::with_capacity(self.width),
             original: None,
         })
     }

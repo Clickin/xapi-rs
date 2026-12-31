@@ -125,17 +125,15 @@ pub(crate) fn decode_slice(
             "O" => RowType::Original,
             _ => continue,
         };
-        let values = current
-            .columns
-            .iter()
-            .zip(fields)
-            .map(|((id, _), value)| {
-                (
-                    id.clone(),
-                    scalar_for(std::str::from_utf8(value).unwrap_or_default(), profile),
-                )
-            })
-            .collect();
+        let width = current
+            .rows
+            .last()
+            .map_or(0, |row| row.values.len().min(64));
+        let mut values = Vec::with_capacity(width);
+        for ((id, _), value) in current.columns.iter().zip(fields) {
+            let text = std::str::from_utf8(value).unwrap_or_default();
+            values.push((id.clone(), scalar_for(text, profile)));
+        }
         if kind == RowType::Original {
             if let Some(row) = current.rows.last_mut() {
                 row.original = Some(values);

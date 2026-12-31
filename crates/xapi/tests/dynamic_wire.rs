@@ -34,3 +34,22 @@ fn dynamic_xml_keeps_owned_ids_and_original_values() {
         }
     }
 }
+
+#[test]
+fn variable_width_rows_preserve_all_cells() {
+    let json =
+        br#"{"Datasets":[{"id":"r","Rows":[{"a":"x","b":"y"},{},{"a":"z"},{"a":"p","b":"q"}]}]}"#;
+    let ssv=b"SSV:UTF-8\x1eDataset:r\x1e_RowType_\x1fa:string(32)\x1fb:string(32)\x1eN\x1fx\x1fy\x1eN\x1eN\x1fz\x1eN\x1fp\x1fq\x1e";
+    for (input, format) in [
+        (json.as_slice(), Format::NexacroJson10),
+        (ssv.as_slice(), Format::NexacroSsv),
+    ] {
+        let doc: RawDocument = from_slice(input, format).unwrap();
+        let rows = &doc.datasets[0].rows;
+        assert_eq!(
+            rows.iter().map(|r| r.values.len()).collect::<Vec<_>>(),
+            [2, 0, 1, 2]
+        );
+        assert_eq!(rows[3].values[1], ("b".into(), RawValue::Text("q".into())));
+    }
+}
