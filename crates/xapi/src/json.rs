@@ -945,15 +945,7 @@ impl<'de> Visitor<'de> for RowVisitor {
             }
             match key.as_str() {
                 "_RowType_" => {
-                    let row_type = map.next_value::<String>()?;
-                    self.kind = match row_type.as_str() {
-                        "N" | "n" => RowType::Normal,
-                        "I" | "i" => RowType::Insert,
-                        "U" | "u" => RowType::Update,
-                        "D" | "d" => RowType::Delete,
-                        "O" | "o" => RowType::Original,
-                        _ => return Err(de::Error::custom("invalid JSON row type")),
-                    };
+                    self.kind = map.next_value_seed(RowTypeSeed)?;
                 }
                 "I" => {
                     self.kind = RowType::Insert;
@@ -994,6 +986,31 @@ impl<'de> Visitor<'de> for RowVisitor {
         })
     }
 }
+// Accept borrowed and scratch-buffer strings without owning a row marker.
+struct RowTypeSeed;
+impl<'de> DeserializeSeed<'de> for RowTypeSeed {
+    type Value = RowType;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<RowType, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+impl Visitor<'_> for RowTypeSeed {
+    type Value = RowType;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+    fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<RowType, E> {
+        match value {
+            "N" | "n" => Ok(RowType::Normal),
+            "I" | "i" => Ok(RowType::Insert),
+            "U" | "u" => Ok(RowType::Update),
+            "D" | "d" => Ok(RowType::Delete),
+            "O" | "o" => Ok(RowType::Original),
+            _ => Err(E::custom("invalid JSON row type")),
+        }
+    }
+}
+
 struct RowValuesSeed {
     limits: crate::Limits,
 }

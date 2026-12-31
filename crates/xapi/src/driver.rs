@@ -1226,6 +1226,7 @@ fn escape_xml(out: &mut String, value: &str, xplatform: bool) -> Result<()> {
 enum Json<'a> {
     Text(Cow<'a, str>),
     Array(Vec<Json<'a>>),
+    Rows(&'a RawDataset),
     Object(Vec<(&'a str, Json<'a>)>),
 }
 
@@ -1251,6 +1252,7 @@ fn java_order<K: AsRef<str>, V>(mut fields: Vec<(K, V)>) -> Vec<(K, V)> {
 fn write_json_value(out: &mut String, value: &Json) {
     match value {
         Json::Text(text) => write_json_string(out, text),
+        Json::Rows(dataset) => write_json_rows(out, dataset),
         Json::Array(items) => {
             out.push('[');
             for (index, item) in items.iter().enumerate() {
@@ -1261,19 +1263,21 @@ fn write_json_value(out: &mut String, value: &Json) {
             }
             out.push(']');
         }
-        Json::Object(fields) => {
-            out.push('{');
-            for (index, (key, item)) in fields.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                write_json_string(out, key);
-                out.push(':');
-                write_json_value(out, item);
-            }
-            out.push('}');
-        }
+        Json::Object(fields) => write_json_object(out, fields),
     }
+}
+
+fn write_json_object(out: &mut String, fields: &[(&str, Json)]) {
+    out.push('{');
+    for (index, (key, item)) in fields.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        write_json_string(out, key);
+        out.push(':');
+        write_json_value(out, item);
+    }
+    out.push('}');
 }
 
 /// Escapes like json-simple's `JSONValue.escape`: `/` is escaped,
@@ -1312,6 +1316,12 @@ fn write_json_string(out: &mut String, value: &str) {
 /// Writes the Nexacro JSON the driver writes (json-simple): keys in hash
 /// order, every value a string.
 pub fn write_json<W: Write>(mut output: W, document: &RawDocument) -> Result<()> {
+    output
+        .write_all(&encode_json(document))
+        .map_err(Error::from)
+}
+
+pub(crate) fn encode_json(document: &RawDocument) -> Vec<u8> {
     let mut root = vec![("version", Json::Text("1.0".into()))];
     let parameters = document
         .parameters
@@ -1342,7 +1352,7 @@ pub fn write_json<W: Write>(mut output: W, document: &RawDocument) -> Result<()>
     }
     let mut out = String::new();
     write_json_value(&mut out, &Json::Object(java_order(root)));
-    output.write_all(out.as_bytes()).map_err(Error::from)
+    out.into_bytes()
 }
 
 fn json_dataset<'a>(dataset: &'a RawDataset) -> Json<'a> {
@@ -1387,27 +1397,6 @@ fn json_dataset<'a>(dataset: &'a RawDataset) -> Json<'a> {
             Json::Object(java_order(fields))
         })
         .collect::<Vec<_>>();
-    let json_row = |code: &'static str, values: Values<'a>, original: bool| {
-        let mut fields = Vec::with_capacity(dataset.columns.len() + 1);
-        fields.push(("_RowType_", Json::Text(code.into())));
-        for (id, data_type, raw) in values.cells(dataset) {
-            // An original row writes only the cells it has.
-            if original && matches!(raw, RawValue::Missing) {
-                continue;
-            }
-            if let Some(text) = scalar_text(data_type, Cell::of(raw).encoded(data_type)) {
-                fields.push((id, Json::Text(text)));
-            }
-        }
-        Json::Object(java_order(fields))
-    };
-    let mut rows = Vec::with_capacity(dataset.rows.len());
-    for row in driver_rows(dataset) {
-        rows.push(json_row(row_code(row.row_type), row.values, false));
-        if let Some(original) = row.original {
-            rows.push(json_row("O", original, true));
-        }
-    }
     let mut fields = vec![("id", Json::Text(dataset.id.as_str().into()))];
     if !constants.is_empty() || !columns.is_empty() {
         let mut info = Vec::new();
@@ -1419,10 +1408,47 @@ fn json_dataset<'a>(dataset: &'a RawDataset) -> Json<'a> {
         }
         fields.push(("ColumnInfo", Json::Object(java_order(info))));
     }
-    if !rows.is_empty() {
-        fields.push(("Rows", Json::Array(rows)));
+    if dataset
+        .rows
+        .iter()
+        .any(|row| row.row_type != RowType::Original)
+    {
+        fields.push(("Rows", Json::Rows(dataset)));
     }
     Json::Object(java_order(fields))
+}
+
+// The hash table capacity depends on the number of present cells, so
+// retain the field buffer but sort each row independently.
+fn write_json_rows<'a>(out: &mut String, dataset: &'a RawDataset) {
+    out.push('[');
+    let mut fields = Vec::with_capacity(dataset.columns.len() + 1);
+    let mut first = true;
+    let mut emit = |code: &'static str, values: Values<'a>, original: bool| {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        fields.push(("_RowType_", Json::Text(code.into())));
+        for (id, data_type, raw) in values.cells(dataset) {
+            if original && matches!(raw, RawValue::Missing) {
+                continue;
+            }
+            if let Some(text) = scalar_text(data_type, Cell::of(raw).encoded(data_type)) {
+                fields.push((id, Json::Text(text)));
+            }
+        }
+        fields = java_order(std::mem::take(&mut fields));
+        write_json_object(out, &fields);
+        fields.clear();
+    };
+    for row in driver_rows(dataset) {
+        emit(row_code(row.row_type), row.values, false);
+        if let Some(original) = row.original {
+            emit("O", original, true);
+        }
+    }
+    out.push(']');
 }
 
 fn row_code(row_type: RowType) -> &'static str {
@@ -1446,6 +1472,12 @@ const RECORD: char = '\u{1e}';
 /// with an empty record; XPLATFORM writes null as an empty field and puts an
 /// empty record only between datasets.
 pub fn write_ssv<W: Write>(mut output: W, document: &RawDocument, xplatform: bool) -> Result<()> {
+    output
+        .write_all(&encode_ssv(document, xplatform)?)
+        .map_err(Error::from)
+}
+
+pub(crate) fn encode_ssv(document: &RawDocument, xplatform: bool) -> Result<Vec<u8>> {
     let mut out = String::new();
     let record = |out: &mut String, text: &str| {
         out.push_str(text);
@@ -1503,14 +1535,14 @@ pub fn write_ssv<W: Write>(mut output: W, document: &RawDocument, xplatform: boo
                 dataset.id
             )));
         }
-        let mut fields = vec!["_RowType_".to_owned()];
+        out.push_str("_RowType_");
         for (position, (id, wire)) in dataset.columns.iter().enumerate() {
             check_ssv(id)?;
             let data_type = wire.as_str();
             let size = column_size(&dataset.column_sizes, position, ssv_default_size(data_type));
-            fields.push(format!("{id}:{}({size})", wire_type(data_type)));
+            write!(out, "{UNIT}{id}:{}({size})", wire_type(data_type)).unwrap();
         }
-        record(&mut out, &fields.join(&UNIT.to_string()));
+        out.push(RECORD);
         for row in driver_rows(dataset) {
             ssv_row(
                 &mut out,
@@ -1531,7 +1563,7 @@ pub fn write_ssv<W: Write>(mut output: W, document: &RawDocument, xplatform: boo
     if !xplatform && document.datasets.is_empty() {
         record(&mut out, "");
     }
-    output.write_all(out.as_bytes()).map_err(Error::from)
+    Ok(out.into_bytes())
 }
 
 fn ssv_row(
@@ -1643,6 +1675,12 @@ impl BinaryOut {
 /// Writes PlatformBinary 5000 as the drivers write it (both profiles share
 /// the layout). Dates go on the wire as epoch milliseconds in UTC.
 pub fn write_binary<W: Write>(mut output: W, document: &RawDocument) -> Result<()> {
+    output
+        .write_all(&encode_binary(document)?)
+        .map_err(Error::from)
+}
+
+pub(crate) fn encode_binary(document: &RawDocument) -> Result<Vec<u8>> {
     let mut out = BinaryOut(Vec::new());
     // The drivers write the variable block only when there are variables.
     if !document.parameters.is_empty() {
@@ -1664,7 +1702,7 @@ pub fn write_binary<W: Write>(mut output: W, document: &RawDocument) -> Result<(
     for dataset in &document.datasets {
         write_binary_dataset(&mut out, dataset)?;
     }
-    output.write_all(&out.0).map_err(Error::from)
+    Ok(out.0)
 }
 
 /// A null of a primitive Java type is written as that type's zero.
@@ -1730,9 +1768,10 @@ fn write_binary_dataset(out: &mut BinaryOut, dataset: &RawDataset) -> Result<()>
     }
     out.u16(DATASET_MARK);
     out.u16(BINARY_VERSION);
-    out.block(header)?;
+    out.bytes(&header.0)?;
+    let mut body = header;
     for row in driver_rows(dataset) {
-        let mut body = BinaryOut(Vec::new());
+        body.0.clear();
         body.u16(match row.row_type {
             RowType::Insert => 2,
             RowType::Update => 4,
@@ -1743,7 +1782,7 @@ fn write_binary_dataset(out: &mut BinaryOut, dataset: &RawDataset) -> Result<()>
         if let Some(original) = row.original {
             binary_cells(&mut body, dataset, original)?;
         }
-        out.block(body)?;
+        out.bytes(&body.0)?;
     }
     out.u32(0);
     Ok(())

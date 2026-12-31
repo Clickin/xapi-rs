@@ -503,14 +503,20 @@ where
 }
 
 pub fn to_vec<T: XapiRoot>(value: &T, format: Format) -> Result<Vec<u8>> {
-    if matches!(format, Format::XPlatformXml4000 | Format::NexacroXml4000) {
-        let mut output = String::with_capacity(512);
-        driver::encode_xml_into(&mut output, value, format == Format::XPlatformXml4000)?;
-        return Ok(output.into_bytes());
+    match format {
+        Format::XPlatformXml4000 | Format::NexacroXml4000 => {
+            let mut output = String::with_capacity(512);
+            driver::encode_xml_into(&mut output, value, format == Format::XPlatformXml4000)?;
+            Ok(output.into_bytes())
+        }
+        Format::NexacroJson10 => Ok(driver::encode_json(&value.encode_raw()?)),
+        Format::XPlatformSsv | Format::NexacroSsv => {
+            driver::encode_ssv(&value.encode_raw()?, format == Format::XPlatformSsv)
+        }
+        Format::NexacroBinary5000 | Format::XPlatformBinary5000 => {
+            driver::encode_binary(&value.encode_raw()?)
+        }
     }
-    let mut output = Vec::new();
-    dynamic::encode(&mut output, &value.encode_raw()?, format)?;
-    Ok(output)
 }
 
 #[cfg(test)]
@@ -1036,6 +1042,18 @@ mod tests {
             false
         )
         .is_err());
+    }
+
+    #[test]
+    fn json_sparse_rows_keep_independent_fields() {
+        let input = br#"{"Datasets":[{"id":"d","ColumnInfo":[{"id":"a","type":"string"},{"id":"b","type":"string"}],"Rows":[{"_RowType_":"\u004e","a":"x"},{"_RowType_":"I","b":"y"}]}]}"#;
+        let doc: RawDocument = from_slice(input, Format::NexacroJson10).unwrap();
+        let encoded = driver::encode_json(&doc);
+        let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        let rows = &value["Datasets"][0]["Rows"];
+        assert_eq!(rows[0]["a"], "x");
+        assert_eq!(rows[1]["b"], "y");
+        assert!(rows[1].get("a").is_none());
     }
 
     #[test]

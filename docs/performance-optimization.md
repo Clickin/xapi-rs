@@ -282,3 +282,24 @@ The serial workspace suite passed 71 tests at baseline and 79 after the
 changes. The ignored 32 MiB BLOB test also passed when run explicitly in
 release mode. The no-derive builds use the dedicated dynamic integration
 test because the existing DTO and compile-fail suites require derive.
+
+## 0.4.3 non-XML follow-up
+
+Apple M4, rustc 1.101.0, same release benches as above, 1,000 rows.
+Each pair compares 407d645 to 0.4.3. Calls exclude reallocations.
+
+| Operation | Warm allocations/op | Median µs/op |
+| --- | ---: | ---: |
+| JSON slice | 13,104 → 12,104 | 599.15 → 618.74 |
+| JSON typed Vec | 12,044 → 11,043 | 333.96 → 329.26 |
+| JSON dynamic encode | 1,035 → 35 | 190.87 → 184.85 |
+| SSV typed Vec | 11,043 → 11,033 | 202.39 → 205.40 |
+| Binary dynamic encode | 1,021 → 21 | 133.89 → 61.71 |
+
+Borrowing JSON row types saves one small allocation per row. Reusing the
+field list and returning the encoded buffer directly reduced typed JSON
+allocation from 1,087,745 to 689,760 B/op. Typed paths still build the raw
+document. Binary block reuse cut reallocations from 3,014 to 14.
+JSON slice and SSV Vec were slower in this run. The unchanged SSV slice
+also moved from 277 to 296 µs, so small timing changes need isolated retests.
+All 17 wire samples and the full conformance report matched the baseline.
