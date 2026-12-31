@@ -366,6 +366,15 @@ fn valid_compact_datetime(v: &str) -> bool {
 }
 
 pub trait XapiScalar: Sized {
+    #[doc(hidden)]
+    fn xml_bytes(&self) -> Option<&[u8]> {
+        None
+    }
+    #[doc(hidden)]
+    fn xml_lexical(&self, _wire: WireType) -> Option<&str> {
+        None
+    }
+
     fn decode_lexical(value: LexicalValue<'_>, wire_type: WireType) -> Result<Self, DecodeError>;
     fn decode_lexical_with_limits(
         value: LexicalValue<'_>,
@@ -383,6 +392,15 @@ pub trait XapiScalar: Sized {
 }
 
 pub trait XapiField: Sized {
+    #[doc(hidden)]
+    fn xml_blob(&self) -> Option<&[u8]> {
+        None
+    }
+    #[doc(hidden)]
+    fn xml_text(&self, _wire: WireType) -> Option<&str> {
+        None
+    }
+
     fn decode_field(value: &crate::RawValue, wire_type: WireType) -> Result<Self, DecodeError>;
     fn decode_field_with_limits(
         value: &crate::RawValue,
@@ -412,6 +430,12 @@ pub trait XapiField: Sized {
 }
 
 impl<T: XapiScalar> XapiField for T {
+    fn xml_blob(&self) -> Option<&[u8]> {
+        self.xml_bytes()
+    }
+    fn xml_text(&self, wire: WireType) -> Option<&str> {
+        self.xml_lexical(wire)
+    }
     fn decode_field(value: &crate::RawValue, wire_type: WireType) -> Result<Self, DecodeError> {
         match value {
             crate::RawValue::Text(value) => {
@@ -471,6 +495,12 @@ impl<T: XapiScalar> XapiField for T {
 }
 
 impl<T: XapiField> XapiField for Option<T> {
+    fn xml_blob(&self) -> Option<&[u8]> {
+        self.as_ref()?.xml_blob()
+    }
+    fn xml_text(&self, wire: WireType) -> Option<&str> {
+        self.as_ref()?.xml_text(wire)
+    }
     fn decode_field(value: &crate::RawValue, wire_type: WireType) -> Result<Self, DecodeError> {
         match value {
             crate::RawValue::Missing | crate::RawValue::Null => Ok(None),
@@ -506,6 +536,18 @@ impl<T: XapiField> XapiField for Option<T> {
 }
 
 impl<T: XapiField> XapiField for crate::Presence<T> {
+    fn xml_blob(&self) -> Option<&[u8]> {
+        match self {
+            Self::Value(v) => v.xml_blob(),
+            _ => None,
+        }
+    }
+    fn xml_text(&self, wire: WireType) -> Option<&str> {
+        match self {
+            Self::Value(v) => v.xml_text(wire),
+            _ => None,
+        }
+    }
     fn decode_field(value: &crate::RawValue, wire_type: WireType) -> Result<Self, DecodeError> {
         match value {
             crate::RawValue::Missing => Ok(Self::Missing),
@@ -545,6 +587,9 @@ impl<T: XapiField> XapiField for crate::Presence<T> {
 }
 
 impl XapiScalar for String {
+    fn xml_lexical(&self, _: WireType) -> Option<&str> {
+        Some(self)
+    }
     fn decode_lexical(value: LexicalValue<'_>, _: WireType) -> Result<Self, DecodeError> {
         match value {
             LexicalValue::Borrowed(value) => Ok(value.to_owned()),
@@ -572,6 +617,9 @@ macro_rules! scalar_number {
 scalar_number!(i32, i64, f32, f64);
 
 impl XapiScalar for bool {
+    fn xml_lexical(&self, _: WireType) -> Option<&str> {
+        Some(if *self { "true" } else { "false" })
+    }
     fn decode_lexical(value: LexicalValue<'_>, wire_type: WireType) -> Result<Self, DecodeError> {
         match value.as_str() {
             Some("true") | Some("1") => Ok(true),
@@ -586,6 +634,9 @@ impl XapiScalar for bool {
 }
 
 impl XapiScalar for Blob {
+    fn xml_bytes(&self) -> Option<&[u8]> {
+        self.encode_bytes(WireType::Blob)
+    }
     fn decode_lexical(value: LexicalValue<'_>, _: WireType) -> Result<Self, DecodeError> {
         match value {
             LexicalValue::Bytes(value) => Ok(Self::new(value.into_owned())),
@@ -630,6 +681,9 @@ impl XapiScalar for Blob {
 }
 
 impl XapiScalar for Vec<u8> {
+    fn xml_bytes(&self) -> Option<&[u8]> {
+        self.encode_bytes(WireType::Blob)
+    }
     fn decode_lexical(value: LexicalValue<'_>, wire_type: WireType) -> Result<Self, DecodeError> {
         Blob::decode_lexical(value, wire_type).map(Blob::into_inner)
     }
@@ -653,6 +707,9 @@ impl XapiScalar for Vec<u8> {
 macro_rules! scalar_lexical_type {
     ($ty:ty) => {
         impl XapiScalar for $ty {
+            fn xml_lexical(&self, _: WireType) -> Option<&str> {
+                Some(self.as_str())
+            }
             fn decode_lexical(value: LexicalValue<'_>, _: WireType) -> Result<Self, DecodeError> {
                 match value {
                     LexicalValue::Owned(value) => <$ty>::new(value),
@@ -672,6 +729,9 @@ scalar_lexical_type!(Time);
 scalar_lexical_type!(DateTime);
 
 impl XapiScalar for Decimal {
+    fn xml_lexical(&self, _: WireType) -> Option<&str> {
+        Some(self.as_str())
+    }
     fn decode_lexical(value: LexicalValue<'_>, _: WireType) -> Result<Self, DecodeError> {
         match value {
             LexicalValue::Owned(value) => Self::new(value),

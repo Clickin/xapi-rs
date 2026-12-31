@@ -15,7 +15,10 @@ use std::{borrow::Cow, fmt::Write as _, io::Write};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 
-use crate::{EncodeError, Error, RawDataset, RawDocument, RawValue, Result, RowType};
+use crate::{
+    EncodeError, Error, RawDataset, RawDocument, RawValue, Result, RowType, WireType, XapiField,
+    XapiRoot, XapiRow,
+};
 
 // ------------------------------------------------------------------- types
 
@@ -44,19 +47,30 @@ pub fn is_text(data_type: &str) -> bool {
 /// The type name the drivers put on the wire.
 pub fn wire_type(data_type: &str) -> String {
     let name = type_name(data_type);
-    match name.as_str() {
-        "BOOLEAN" | "SHORT" | "USHORT" | "INT" | "UINT" => "int".to_owned(),
-        "LONG" | "ULONG" | "DECIMAL" | "BIGDECIMAL" => "bigdecimal".to_owned(),
-        "FLOAT" | "DOUBLE" => "float".to_owned(),
-        "FILE" | "BLOB" => "blob".to_owned(),
-        "STRING" | "CHAR" => "string".to_owned(),
-        _ => name.to_ascii_lowercase(),
-    }
+    known_type(&name).map_or_else(|| name.to_ascii_lowercase(), str::to_owned)
+}
+
+fn known_type(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "BOOLEAN" | "SHORT" | "USHORT" | "INT" | "UINT" => "int",
+        "LONG" | "ULONG" | "DECIMAL" | "BIGDECIMAL" => "bigdecimal",
+        "FLOAT" | "DOUBLE" => "float",
+        "FILE" | "BLOB" => "blob",
+        "STRING" | "CHAR" => "string",
+        "DATE" => "date",
+        "TIME" => "time",
+        "DATETIME" => "datetime",
+        _ => return None,
+    })
 }
 
 /// The column size the XML, JSON and PlatformBinary writers use when none is set.
 pub fn default_size(data_type: &str) -> u32 {
-    match type_name(data_type).as_str() {
+    canonical_size(&type_name(data_type))
+}
+
+fn canonical_size(data_type: &str) -> u32 {
+    match data_type {
         "SHORT" | "USHORT" | "INT" | "UINT" | "FLOAT" => 4,
         "LONG" | "ULONG" | "DOUBLE" => 8,
         "DECIMAL" | "BIGDECIMAL" => 16,
@@ -657,6 +671,11 @@ impl<'a> Cell<'a> {
             {
                 Self::Value(text)
             }
+            Self::Value(text) if data_type == "BOOLEAN" => Self::Value(if is_true(&text) {
+                "1".into()
+            } else {
+                "0".into()
+            }),
             Self::Value(text) => {
                 encode_value(data_type, &text).map_or(Self::Null, |v| Self::Value(v.into()))
             }
@@ -820,6 +839,158 @@ fn const_text<'a>(data_type: &str, cell: Cell<'a>) -> Option<Cow<'a, str>> {
 
 // --------------------------------------------------------------------- XML
 
+/// Appends one XML document, rolling back the append on a conversion error.
+/// Clear the string between documents to reuse its capacity.
+pub fn encode_xml_into<T: XapiRoot>(out: &mut String, value: &T, xplatform: bool) -> Result<()> {
+    let mark = out.len();
+    let result = encode_xml(out, None, value, xplatform);
+    if result.is_err() {
+        out.truncate(mark);
+    }
+    result
+}
+
+/// Writes complete rows in batches. A later error can leave partial XML in
+/// the writer. Tracked, constant and manually implemented rows use the
+/// buffered compatibility path. The caller owns flushing the writer.
+pub fn stream_xml<T: XapiRoot, W: Write>(mut writer: W, value: &T, xplatform: bool) -> Result<()> {
+    let mut out = String::with_capacity(8192);
+    encode_xml(&mut out, Some(&mut writer), value, xplatform)?;
+    writer.write_all(out.as_bytes())?;
+    Ok(())
+}
+
+fn encode_xml<'a, T: XapiRoot>(
+    out: &'a mut String,
+    writer: Option<&'a mut dyn Write>,
+    value: &T,
+    xplatform: bool,
+) -> Result<()> {
+    let mut sink = XmlOutput {
+        out,
+        writer,
+        xplatform,
+        error: None,
+    };
+    if !value.encode_xml_body(&mut sink)? {
+        return xml_document(sink.out, &value.encode_raw()?, xplatform);
+    }
+    if let Some(error) = sink.error {
+        return Err(error);
+    }
+    sink.out.push_str("</Root>\n");
+    Ok(())
+}
+
+#[doc(hidden)]
+pub struct XmlOutput<'a> {
+    out: &'a mut String,
+    writer: Option<&'a mut dyn Write>,
+    xplatform: bool,
+    // As in encode_raw, field conversion errors precede XML validation errors.
+    error: Option<Error>,
+}
+
+impl XmlOutput<'_> {
+    pub fn begin(&mut self, parameters: Vec<(String, RawValue)>) {
+        self.error = xml_header(
+            self.out,
+            &RawDocument {
+                parameters,
+                ..Default::default()
+            },
+            self.xplatform,
+        )
+        .err();
+    }
+
+    pub fn dataset<R: XapiRow + 'static>(&mut self, id: &str, rows: &[R]) -> Result<()> {
+        let fields = R::schema().fields;
+        if self.writer.is_none() {
+            self.out.reserve(
+                (24 + 28 * fields.len())
+                    .saturating_mul(rows.len())
+                    .min(16 << 20),
+            );
+        }
+        if self.error.is_none() {
+            self.out.push_str("\t<Dataset id=\"");
+            self.error = escape_xml(self.out, id, self.xplatform).err();
+            self.out.push_str("\">\n\t\t<ColumnInfo>\n");
+            for field in fields {
+                if self.error.is_some() {
+                    break;
+                }
+                self.error = xml_column(
+                    self.out,
+                    field.id,
+                    field.wire,
+                    None,
+                    field.size,
+                    self.xplatform,
+                )
+                .err();
+            }
+            self.out.push_str("\t\t</ColumnInfo>\n\t\t<Rows>\n");
+        }
+        for row in rows {
+            if self.error.is_none() {
+                self.out.push_str("\t\t\t<Row>\n");
+            }
+            row.encode_xml_fields(self)?;
+            if self.error.is_some() {
+                continue;
+            }
+            self.out.push_str("\t\t\t</Row>\n");
+            if let Some(writer) = &mut self.writer {
+                if self.out.len() >= 8192 {
+                    writer.write_all(self.out.as_bytes())?;
+                    self.out.clear();
+                }
+            }
+        }
+        self.out.push_str("\t\t</Rows>\n\t</Dataset>\n");
+        Ok(())
+    }
+
+    pub fn field<F: XapiField>(&mut self, id: &str, wire: WireType, value: &F) -> Result<()> {
+        if wire == WireType::Blob {
+            if let Some(bytes) = value.xml_blob() {
+                if self.error.is_none() {
+                    self.error = xml_open_cell(self.out, id, "\t\t\t\t", self.xplatform).err();
+                    if self.error.is_none() {
+                        // Standard base64 contains no XML metacharacters.
+                        self.out.reserve(bytes.len().div_ceil(3) * 4 + 64);
+                        STANDARD.encode_string(bytes, self.out);
+                        self.out.push_str("</Col>\n");
+                    }
+                }
+                return Ok(());
+            }
+        }
+        let raw;
+        let cell = if let Some(text) = value.xml_text(wire) {
+            Cell::Value(Cow::Borrowed(text))
+        } else {
+            raw = value.encode_field(wire)?;
+            Cell::of(&raw)
+        };
+        if self.error.is_none() {
+            self.error = xml_cell(
+                self.out,
+                id,
+                wire.as_str(),
+                cell,
+                "\t\t\t\t",
+                self.xplatform,
+                false,
+            )
+            .err();
+        }
+        Ok(())
+    }
+}
+
 /// Writes the XML the drivers write: XPLATFORM (`xplatform`) or Nexacro.
 ///
 /// XPLATFORM writes a `ver` attribute, constant columns after the columns,
@@ -828,7 +999,21 @@ fn const_text<'a>(data_type: &str, cell: Cell<'a>) -> Option<Cow<'a, str>> {
 /// it rejects the control characters other than TAB, LF and CR, which XML
 /// 1.0 cannot hold.
 pub fn write_xml<W: Write>(mut output: W, document: &RawDocument, xplatform: bool) -> Result<()> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(512);
+    xml_document(&mut out, document, xplatform)?;
+    output.write_all(out.as_bytes()).map_err(Error::from)
+}
+
+fn xml_document(out: &mut String, document: &RawDocument, xplatform: bool) -> Result<()> {
+    xml_header(out, document, xplatform)?;
+    for dataset in &document.datasets {
+        write_xml_dataset(out, dataset, xplatform)?;
+    }
+    out.push_str("</Root>\n");
+    Ok(())
+}
+
+fn xml_header(out: &mut String, document: &RawDocument, xplatform: bool) -> Result<()> {
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     if xplatform {
         out.push_str("<Root xmlns=\"http://www.tobesoft.com/platform/dataset\" ver=\"5000\">\n");
@@ -843,9 +1028,9 @@ pub fn write_xml<W: Write>(mut output: W, document: &RawDocument, xplatform: boo
             let data_type = &parameter_type(document, index);
             let text = scalar_text(data_type, Cell::of(value).encoded(data_type));
             out.push_str("\t\t<Parameter id=\"");
-            escape_xml(&mut out, id, xplatform)?;
+            escape_xml(out, id, xplatform)?;
             out.push_str("\" type=\"");
-            escape_xml(&mut out, &wire_type(data_type), xplatform)?;
+            escape_xml(out, &wire_type(data_type), xplatform)?;
             out.push('"');
             let Some(text) = text else {
                 out.push_str("/>\n");
@@ -855,16 +1040,12 @@ pub fn write_xml<W: Write>(mut output: W, document: &RawDocument, xplatform: boo
                 out.push_str(" encrypt=\"base64\"");
             }
             out.push('>');
-            escape_xml(&mut out, &text, xplatform)?;
+            escape_xml(out, &text, xplatform)?;
             out.push_str("</Parameter>\n");
         }
         out.push_str("\t</Parameters>\n");
     }
-    for dataset in &document.datasets {
-        write_xml_dataset(&mut out, dataset, xplatform)?;
-    }
-    out.push_str("</Root>\n");
-    output.write_all(out.as_bytes()).map_err(Error::from)
+    Ok(())
 }
 
 fn write_xml_dataset(out: &mut String, dataset: &RawDataset, xplatform: bool) -> Result<()> {
@@ -875,19 +1056,14 @@ fn write_xml_dataset(out: &mut String, dataset: &RawDataset, xplatform: bool) ->
         write_xml_constants(out, dataset, xplatform)?;
     }
     for (index, (id, wire)) in dataset.columns.iter().enumerate() {
-        let data_type = wire.as_str();
-        out.push_str("\t\t\t<Column id=\"");
-        escape_xml(out, id, xplatform)?;
-        out.push_str("\" type=\"");
-        escape_xml(out, &wire_type(data_type), xplatform)?;
-        out.push_str("\" size=\"");
-        let size = column_size(&dataset.column_sizes, index, default_size(data_type));
-        escape_xml(out, &size, xplatform)?;
-        out.push('"');
-        if is_blob(data_type) {
-            out.push_str(" encrypt=\"base64\"");
-        }
-        out.push_str("/>\n");
+        xml_column(
+            out,
+            id,
+            *wire,
+            dataset.column_sizes.get(index).and_then(Option::as_deref),
+            None,
+            xplatform,
+        )?;
     }
     if xplatform {
         write_xml_constants(out, dataset, xplatform)?;
@@ -950,43 +1126,111 @@ fn write_xml_cells(
     original: bool,
 ) -> Result<()> {
     for (id, data_type, raw) in values.cells(dataset) {
-        let cell = Cell::of(raw).encoded(data_type);
-        let text = match cell {
-            Cell::Value(text) => text,
-            // The drivers hold an unset BOOLEAN as false; an original row the
-            // driver never filled has no cells.
-            _ if original || data_type != "BOOLEAN" => continue,
-            _ => "0".into(),
-        };
-        out.push_str(indent);
-        out.push_str("<Col id=\"");
-        escape_xml(out, id, xplatform)?;
-        out.push_str("\">");
-        escape_xml(out, &text, xplatform)?;
-        out.push_str("</Col>\n");
+        xml_cell(
+            out,
+            id,
+            data_type,
+            Cell::of(raw),
+            indent,
+            xplatform,
+            original,
+        )?;
     }
     Ok(())
 }
 
+fn xml_column(
+    out: &mut String,
+    id: &str,
+    wire: WireType,
+    size: Option<&str>,
+    declared: Option<usize>,
+    xplatform: bool,
+) -> Result<()> {
+    let data_type = wire.as_str();
+    out.push_str("\t\t\t<Column id=\"");
+    escape_xml(out, id, xplatform)?;
+    out.push_str("\" type=\"");
+    out.push_str(known_type(data_type).expect("canonical wire type"));
+    out.push_str("\" size=\"");
+    if let Some(size) = size.filter(|s| !s.is_empty()) {
+        escape_xml(out, size, xplatform)?;
+    } else {
+        write!(
+            out,
+            "{}",
+            declared.unwrap_or_else(|| canonical_size(data_type) as usize)
+        )
+        .unwrap();
+    }
+    out.push('"');
+    if wire == WireType::Blob {
+        out.push_str(" encrypt=\"base64\"");
+    }
+    out.push_str("/>\n");
+    Ok(())
+}
+
+fn xml_open_cell(out: &mut String, id: &str, indent: &str, xplatform: bool) -> Result<()> {
+    out.push_str(indent);
+    out.push_str("<Col id=\"");
+    escape_xml(out, id, xplatform)?;
+    out.push_str("\">");
+    Ok(())
+}
+
+fn xml_cell(
+    out: &mut String,
+    id: &str,
+    data_type: &str,
+    cell: Cell<'_>,
+    indent: &str,
+    xplatform: bool,
+    original: bool,
+) -> Result<()> {
+    let cell = cell.encoded(data_type);
+    let text = match cell {
+        Cell::Value(text) => text,
+        // The drivers hold an unset BOOLEAN as false; an original row the
+        // driver never filled has no cells.
+        _ if original || data_type != "BOOLEAN" => return Ok(()),
+        _ => "0".into(),
+    };
+    xml_open_cell(out, id, indent, xplatform)?;
+    escape_xml(out, &text, xplatform)?;
+    out.push_str("</Col>\n");
+
+    Ok(())
+}
+
 fn escape_xml(out: &mut String, value: &str, xplatform: bool) -> Result<()> {
-    for c in value.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            ' ' if xplatform => out.push_str("&#32;"),
-            c if c < ' ' && xplatform => write!(out, "&#{};", c as u32).unwrap(),
-            c if c < ' ' && !matches!(c, '\t' | '\n' | '\r') => {
+    let mut start = 0;
+    for (i, b) in value.bytes().enumerate() {
+        let escape = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&apos;",
+            b' ' if xplatform => "&#32;",
+            0..=31 if xplatform => {
+                out.push_str(&value[start..i]);
+                write!(out, "&#{b};").unwrap();
+                start = i + 1;
+                continue;
+            }
+            0..=31 if !matches!(b, b'\t' | b'\n' | b'\r') => {
                 return Err(encode_error(format!(
-                    "character U+{:04X} is not valid XML 1.0",
-                    c as u32
+                    "character U+{b:04X} is not valid XML 1.0"
                 )))
             }
-            c => out.push(c),
-        }
+            _ => continue,
+        };
+        out.push_str(&value[start..i]);
+        out.push_str(escape);
+        start = i + 1;
     }
+    out.push_str(&value[start..]);
     Ok(())
 }
 

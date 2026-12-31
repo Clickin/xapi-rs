@@ -293,6 +293,10 @@ pub trait XapiRoot: Sized + Send + Sync + 'static {
     fn decoder(strict: bool, limits: Limits) -> Self::Decoder;
     fn decode_raw(document: RawDocument) -> Result<Self>;
     fn encode_raw(&self) -> Result<RawDocument>;
+    #[doc(hidden)]
+    fn encode_xml_body(&self, _sink: &mut driver::XmlOutput<'_>) -> Result<bool> {
+        Ok(false)
+    }
     fn encode_stream(&self, sink: &mut dyn XapiEncodeSink) -> Result<()>;
 }
 
@@ -349,6 +353,10 @@ pub trait XapiRootDecoder<T>: Sized {
 }
 
 pub trait XapiRow: Sized + Send + Sync {
+    #[doc(hidden)]
+    fn encode_xml_fields(&self, _sink: &mut driver::XmlOutput<'_>) -> Result<()> {
+        Err(EncodeError::Message("manual row requires raw encoding".into()).into())
+    }
     #[doc(hidden)]
     fn derived_schema() -> bool {
         false
@@ -486,12 +494,22 @@ where
     T: XapiRoot,
     W: std::io::Write,
 {
+    if matches!(format, Format::XPlatformXml4000 | Format::NexacroXml4000) {
+        let mut writer = writer;
+        writer.write_all(&to_vec(value, format)?)?;
+        return Ok(());
+    }
     dynamic::encode(writer, &value.encode_raw()?, format)
 }
 
 pub fn to_vec<T: XapiRoot>(value: &T, format: Format) -> Result<Vec<u8>> {
+    if matches!(format, Format::XPlatformXml4000 | Format::NexacroXml4000) {
+        let mut output = String::with_capacity(512);
+        driver::encode_xml_into(&mut output, value, format == Format::XPlatformXml4000)?;
+        return Ok(output.into_bytes());
+    }
     let mut output = Vec::new();
-    to_writer(&mut output, value, format)?;
+    dynamic::encode(&mut output, &value.encode_raw()?, format)?;
     Ok(output)
 }
 
@@ -1397,6 +1415,37 @@ mod tests {
             let encoded = String::from_utf8(to_vec(&value, format).unwrap()).unwrap();
             assert_eq!(encoded, expected, "{format:?}");
         }
+    }
+
+    #[test]
+    fn xml_buffer_and_batched_writer_preserve_bytes_and_error_boundaries() {
+        let mut value = DriverResponse {
+            p: "p".into(),
+            d: (0..1000)
+                .map(|_| DriverRow {
+                    a: "한글 & <x>".into(),
+                })
+                .collect(),
+        };
+        for xp in [true, false] {
+            let mut expected = Vec::new();
+            driver::write_xml(&mut expected, &value.encode_raw().unwrap(), xp).unwrap();
+            let mut buf = String::from("prefix");
+            driver::encode_xml_into(&mut buf, &value, xp).unwrap();
+            assert_eq!(&buf.as_bytes()[6..], expected);
+            let mut streamed = Vec::new();
+            driver::stream_xml(&mut streamed, &value, xp).unwrap();
+            assert_eq!(streamed, expected);
+        }
+        value.d.last_mut().unwrap().a.push('\0');
+        let mut buf = String::from("prefix");
+        assert!(driver::encode_xml_into(&mut buf, &value, false).is_err());
+        assert_eq!(buf, "prefix");
+        let mut out = Vec::new();
+        assert!(to_writer(&mut out, &value, Format::NexacroXml4000).is_err());
+        assert!(out.is_empty());
+        assert!(driver::stream_xml(&mut out, &value, false).is_err());
+        assert!(out.len() >= 8192);
     }
 
     #[test]
