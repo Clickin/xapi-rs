@@ -36,3 +36,13 @@ harness = false
 [dependencies.xapi-derive]
 workspace = true
 optional = true
+
+[[bench]]
+name = "throughput"
+harness = false
+required-features = ["derive"]
+
+[[bench]]
+name = "allocations"
+harness = false
+required-features = ["derive"]
