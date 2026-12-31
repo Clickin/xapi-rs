@@ -118,6 +118,12 @@ fn case<T: XapiRoot>(name: &str, n: usize, dto: T, format: Format) {
 }
 
 pub fn run() {
+    // First codec invocation in a fresh process, with no fixture encoding.
+    let bytes = include_bytes!("request2.xml");
+    measure("startup,slice", 1, bytes.len(), || {
+        from_slice::<Two>(black_box(bytes), XML).unwrap()
+    });
+    assert_eq!(to_vec(&Two::make(1, "test"), XML).unwrap(), bytes);
     case("request2", 1, Two::make(1, "test"), XML);
     case("request3", 1, Three::make(1, "test"), XML);
     case("request5", 1, Five::make(1, "test"), XML);

@@ -10,7 +10,16 @@ fn measure<T>(key: &str, rows: usize, bytes: usize, mut op: impl FnMut() -> T) {
         start.elapsed().as_nanos() as f64 / count as f64
     };
     let cold = sample(1);
+    // Keep the process-first sample, then allow CPU frequency to settle
+    // before calibrating batches for the small request fixtures.
+    if key == "startup,slice" {
+        let start = Instant::now();
+        while start.elapsed().as_millis() < 300 {
+            sample(1024);
+        }
+    }
     let count = (3_000_000. / sample(2)).clamp(1., 10000.) as usize;
+    let _ = sample(count);
     let mut samples = [0.; 11];
     for time in &mut samples {
         *time = sample(count);

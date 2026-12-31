@@ -46,3 +46,8 @@ required-features = ["derive"]
 name = "allocations"
 harness = false
 required-features = ["derive"]
+
+[[bench]]
+name = "buffers"
+harness = false
+required-features = ["derive"]

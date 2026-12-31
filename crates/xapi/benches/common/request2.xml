@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Root xmlns="http://www.tobesoft.com/platform/dataset" ver="5000">
+	<Parameters/>
+	<Dataset id="res">
+		<ColumnInfo>
+			<Column id="a" type="string" size="32"/>
+			<Column id="b" type="string" size="32"/>
+		</ColumnInfo>
+		<Rows>
+			<Row>
+				<Col id="a">test</Col>
+				<Col id="b">test</Col>
+			</Row>
+		</Rows>
+	</Dataset>
+</Root>
