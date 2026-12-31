@@ -907,11 +907,7 @@ impl XmlOutput<'_> {
     pub fn dataset<R: XapiRow + 'static>(&mut self, id: &str, rows: &[R]) -> Result<()> {
         let fields = R::schema().fields;
         if self.writer.is_none() {
-            self.out.reserve(
-                (24 + 28 * fields.len())
-                    .saturating_mul(rows.len())
-                    .min(16 << 20),
-            );
+            reserve_xml_rows(self.out, fields.len(), rows.len());
         }
         if self.error.is_none() {
             self.out.push_str("\t<Dataset id=\"");
@@ -957,7 +953,7 @@ impl XmlOutput<'_> {
         if wire == WireType::Blob {
             if let Some(bytes) = value.xml_blob() {
                 if self.error.is_none() {
-                    self.error = xml_open_cell(self.out, id, "\t\t\t\t", self.xplatform).err();
+                    self.error = xml_open_cell(self.out, id, false, self.xplatform).err();
                     if self.error.is_none() {
                         // Standard base64 contains no XML metacharacters.
                         self.out.reserve(bytes.len().div_ceil(3) * 4 + 64);
@@ -976,16 +972,7 @@ impl XmlOutput<'_> {
             Cell::of(&raw)
         };
         if self.error.is_none() {
-            self.error = xml_cell(
-                self.out,
-                id,
-                wire.as_str(),
-                cell,
-                "\t\t\t\t",
-                self.xplatform,
-                false,
-            )
-            .err();
+            self.error = xml_cell(self.out, id, wire.as_str(), cell, self.xplatform, false).err();
         }
         Ok(())
     }
@@ -1048,6 +1035,11 @@ fn xml_header(out: &mut String, document: &RawDocument, xplatform: bool) -> Resu
     Ok(())
 }
 
+fn reserve_xml_rows(out: &mut String, columns: usize, rows: usize) {
+    // Approximate row markup and small cells. Limit speculation for sparse data.
+    out.reserve((24 + 28 * columns).saturating_mul(rows).min(16 << 20));
+}
+
 fn write_xml_dataset(out: &mut String, dataset: &RawDataset, xplatform: bool) -> Result<()> {
     out.push_str("\t<Dataset id=\"");
     escape_xml(out, &dataset.id, xplatform)?;
@@ -1069,6 +1061,7 @@ fn write_xml_dataset(out: &mut String, dataset: &RawDataset, xplatform: bool) ->
         write_xml_constants(out, dataset, xplatform)?;
     }
     out.push_str("\t\t</ColumnInfo>\n\t\t<Rows>\n");
+    reserve_xml_rows(out, dataset.columns.len(), dataset.rows.len());
     for row in driver_rows(dataset) {
         out.push_str("\t\t\t<Row");
         match row.row_type {
@@ -1078,10 +1071,10 @@ fn write_xml_dataset(out: &mut String, dataset: &RawDataset, xplatform: bool) ->
             _ => {}
         }
         out.push_str(">\n");
-        write_xml_cells(out, dataset, row.values, "\t\t\t\t", xplatform, false)?;
+        write_xml_cells(out, dataset, row.values, xplatform, false)?;
         if let Some(original) = row.original {
             out.push_str("\t\t\t\t<OrgRow>\n");
-            write_xml_cells(out, dataset, original, "\t\t\t\t\t", xplatform, true)?;
+            write_xml_cells(out, dataset, original, xplatform, true)?;
             out.push_str("\t\t\t\t</OrgRow>\n");
         }
         out.push_str("\t\t\t</Row>\n");
@@ -1121,20 +1114,11 @@ fn write_xml_cells(
     out: &mut String,
     dataset: &RawDataset,
     values: Values<'_>,
-    indent: &str,
     xplatform: bool,
     original: bool,
 ) -> Result<()> {
     for (id, data_type, raw) in values.cells(dataset) {
-        xml_cell(
-            out,
-            id,
-            data_type,
-            Cell::of(raw),
-            indent,
-            xplatform,
-            original,
-        )?;
+        xml_cell(out, id, data_type, Cell::of(raw), xplatform, original)?;
     }
     Ok(())
 }
@@ -1171,9 +1155,11 @@ fn xml_column(
     Ok(())
 }
 
-fn xml_open_cell(out: &mut String, id: &str, indent: &str, xplatform: bool) -> Result<()> {
-    out.push_str(indent);
-    out.push_str("<Col id=\"");
+fn xml_open_cell(out: &mut String, id: &str, original: bool, xplatform: bool) -> Result<()> {
+    if original {
+        out.push('\t');
+    }
+    out.push_str("\t\t\t\t<Col id=\"");
     escape_xml(out, id, xplatform)?;
     out.push_str("\">");
     Ok(())
@@ -1184,7 +1170,6 @@ fn xml_cell(
     id: &str,
     data_type: &str,
     cell: Cell<'_>,
-    indent: &str,
     xplatform: bool,
     original: bool,
 ) -> Result<()> {
@@ -1196,7 +1181,7 @@ fn xml_cell(
         _ if original || data_type != "BOOLEAN" => return Ok(()),
         _ => "0".into(),
     };
-    xml_open_cell(out, id, indent, xplatform)?;
+    xml_open_cell(out, id, original, xplatform)?;
     escape_xml(out, &text, xplatform)?;
     out.push_str("</Col>\n");
 
