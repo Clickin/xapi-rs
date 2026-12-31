@@ -1,0 +1,9 @@
+fixture,operation,phase,alloc,realloc,dealloc,allocated_bytes,peak_live,retained,alloc_per_row
+rows1,encode_xml_into,first,1,3,0,781,424,424,1.0000
+rows1,encode_xml_into,warm,0,0,0,0,0,0,0.0000
+rows1,stream_xml,first,1,0,1,8192,8192,0,1.0000
+rows1,stream_xml,warm,1,0,1,8192,8192,0,1.0000
+rows10000,encode_xml_into,first,1,3,0,800478,800121,800121,0.0001
+rows10000,encode_xml_into,warm,0,0,0,0,0,0,0.0000
+rows10000,stream_xml,first,1,1,1,24576,16384,0,0.0001
+rows10000,stream_xml,warm,1,1,1,24576,16384,0,0.0001
