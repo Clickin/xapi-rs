@@ -3,6 +3,12 @@
 //! The core crate remains independent of HTTP types. This crate only maps
 //! status/header policy to the core streaming reader and writer APIs.
 //!
+//! Use [`decode_response_slice`] for a small body already in memory. It
+//! runs inline, including on a Tokio worker. For large async bodies, bound
+//! concurrent calls at the caller to avoid saturating the blocking pool.
+//! Timeouts signal cancellation at the next read boundary. Interrupting a
+//! pending read also requires a transport deadline.
+//!
 //! Enable the `tokio` feature for `decode_response_async`, which runs the
 //! synchronous core parser behind `SyncIoBridge` without buffering the body.
 
@@ -33,6 +39,30 @@ pub struct Options {
     pub limits: Limits,
 }
 
+fn response_format(status: StatusCode, headers: &HeaderMap) -> Result<Format, HttpError> {
+    if !status.is_success() {
+        return Err(HttpError::Status(status));
+    }
+    request_format(headers)
+}
+
+/// Decode a small buffered response without a worker handoff. Custom
+/// limits and strict mode use the same reader path as streaming requests.
+pub fn decode_response_slice<T: XapiRoot>(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &[u8],
+    options: Options,
+) -> Result<T, HttpError> {
+    let format = response_format(status, headers)?;
+    if options == Options::default() {
+        xapi::from_slice(body, format).map_err(HttpError::from)
+    } else {
+        xapi::from_reader_with_options(body, format, options.limits, options.strict)
+            .map_err(HttpError::from)
+    }
+}
+
 pub fn decode_response<T, R>(
     status: StatusCode,
     headers: &HeaderMap,
@@ -43,10 +73,7 @@ where
     T: XapiRoot,
     R: Read,
 {
-    if !status.is_success() {
-        return Err(HttpError::Status(status));
-    }
-    let format = request_format(headers)?;
+    let format = response_format(status, headers)?;
     xapi::from_reader_with_options(body, format, options.limits, options.strict)
         .map_err(HttpError::from)
 }
@@ -137,13 +164,15 @@ where
     T: XapiRoot + Send + 'static,
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    let headers = headers.clone();
+    let format = response_format(status, headers).map_err(AsyncHttpError::from)?;
     let task_cancelled = Arc::clone(&cancelled);
     let task = tokio::task::spawn_blocking(move || {
-        let body = tokio_util::io::SyncIoBridge::new(body);
-        decode_response_with_cancel(status, &headers, body, options, || {
-            task_cancelled.load(Ordering::Acquire)
-        })
+        let body = CancelReader {
+            inner: tokio_util::io::SyncIoBridge::new(body),
+            cancelled: || task_cancelled.load(Ordering::Acquire),
+        };
+        xapi::from_reader_with_options(body, format, options.limits, options.strict)
+            .map_err(HttpError::from)
     });
     let result = match timeout {
         Some(duration) => match tokio::time::timeout(duration, task).await {
@@ -286,6 +315,61 @@ mod tests {
             request_format(&headers),
             Err(HttpError::ContentType)
         ));
+    }
+
+    #[test]
+    fn buffered_response_honors_policy_and_limits() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/xml"),
+        );
+        let body=br#"<Root><Dataset id="rows"><Rows><Row><Col id="id">7</Col><Col id="extra"/></Row></Rows></Dataset></Root>"#;
+        let decode =
+            |status, options| decode_response_slice::<Response>(status, &headers, body, options);
+        assert_eq!(
+            decode(StatusCode::OK, Options::default()).unwrap().rows[0].id,
+            7
+        );
+        assert!(matches!(
+            decode(StatusCode::FORBIDDEN, Options::default()),
+            Err(HttpError::Status(_))
+        ));
+        assert!(decode(
+            StatusCode::OK,
+            Options {
+                strict: true,
+                ..Default::default()
+            }
+        )
+        .is_err());
+        let mut options = Options::default();
+        options.limits.max_document_bytes = 8;
+        assert!(decode(StatusCode::OK, options).is_err());
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn timeout_signals_cancellation_even_during_a_pending_read() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/xml"),
+        );
+        let (body, peer) = tokio::io::duplex(16);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let result = decode_response_async_with_cancel::<Response, _>(
+            StatusCode::OK,
+            &headers,
+            body,
+            Options::default(),
+            cancelled.clone(),
+            Some(std::time::Duration::from_millis(10)),
+        )
+        .await;
+        drop(peer);
+        assert!(matches!(result, Err(AsyncHttpError::Timeout)));
+        assert!(cancelled.load(Ordering::Acquire));
     }
 
     #[test]
