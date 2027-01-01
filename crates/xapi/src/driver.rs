@@ -199,6 +199,9 @@ pub fn java_integer(value: &str, bits: u32) -> String {
     if value.is_empty() {
         return "0".to_owned();
     }
+    if value.len() <= 9 && !value.starts_with('0') && value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.to_owned();
+    }
     let value = without_commas(trim_if_space(value));
     if !value.contains('.') {
         if bits == 32 && (value.starts_with("0x") || value.starts_with("0X")) {
@@ -1188,9 +1191,34 @@ fn xml_cell(
     Ok(())
 }
 
+const fn xml_special(xplatform: bool) -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < 32 {
+        table[i] = true;
+        i += 1;
+    }
+    table[b' ' as usize] = xplatform;
+    table[b'&' as usize] = true;
+    table[b'<' as usize] = true;
+    table[b'>' as usize] = true;
+    table[b'"' as usize] = true;
+    table[b'\'' as usize] = true;
+    table
+}
+
 fn escape_xml(out: &mut String, value: &str, xplatform: bool) -> Result<()> {
+    const SPECIAL: [[bool; 256]; 2] = [xml_special(false), xml_special(true)];
+    let special = &SPECIAL[xplatform as usize];
+    if !value.bytes().any(|b| special[b as usize]) {
+        out.push_str(value);
+        return Ok(());
+    }
     let mut start = 0;
     for (i, b) in value.bytes().enumerate() {
+        if !special[b as usize] {
+            continue;
+        }
         let escape = match b {
             b'&' => "&amp;",
             b'<' => "&lt;",
@@ -1230,22 +1258,27 @@ enum Json<'a> {
     Object(Vec<(&'a str, Json<'a>)>),
 }
 
-/// The bucket `java.util.HashMap` puts a key in.
-fn java_bucket(key: &str, capacity: usize) -> usize {
+/// The spread hash used by `java.util.HashMap`.
+fn java_hash(key: &str) -> usize {
     let mut hash: u32 = 0;
     for unit in key.encode_utf16() {
         hash = hash.wrapping_mul(31).wrapping_add(u32::from(unit));
     }
     hash ^= hash >> 16;
-    hash as usize & (capacity - 1)
+    hash as usize
+}
+
+fn java_bucket_mask(len: usize) -> usize {
+    let mut capacity = 16;
+    while len > capacity * 3 / 4 {
+        capacity *= 2;
+    }
+    capacity - 1
 }
 
 fn java_order<K: AsRef<str>, V>(mut fields: Vec<(K, V)>) -> Vec<(K, V)> {
-    let mut capacity = 16;
-    while fields.len() > capacity * 3 / 4 {
-        capacity *= 2;
-    }
-    fields.sort_by_key(|(key, _)| java_bucket(key.as_ref(), capacity));
+    let mask = java_bucket_mask(fields.len());
+    fields.sort_by_key(|(key, _)| java_hash(key.as_ref()) & mask);
     fields
 }
 
@@ -1263,13 +1296,13 @@ fn write_json_value(out: &mut String, value: &Json) {
             }
             out.push(']');
         }
-        Json::Object(fields) => write_json_object(out, fields),
+        Json::Object(fields) => write_json_object(out, fields.iter()),
     }
 }
 
-fn write_json_object(out: &mut String, fields: &[(&str, Json)]) {
+fn write_json_object<'a>(out: &mut String, fields: impl Iterator<Item = &'a (&'a str, Json<'a>)>) {
     out.push('{');
-    for (index, (key, item)) in fields.iter().enumerate() {
+    for (index, (key, item)) in fields.enumerate() {
         if index > 0 {
             out.push(',');
         }
@@ -1286,6 +1319,15 @@ fn write_json_object(out: &mut String, fields: &[(&str, Json)]) {
 fn write_json_string(out: &mut String, value: &str) {
     out.reserve(value.len() + 2);
     out.push('"');
+    // C2 and E2 lead the UTF-8 sequences for U+0080–009F and U+2000–20FF.
+    if !value
+        .bytes()
+        .any(|b| b < 0x20 || matches!(b, b'"' | b'\\' | b'/' | 0x7f | 0xc2 | 0xe2))
+    {
+        out.push_str(value);
+        out.push('"');
+        return;
+    }
     let mut start = 0;
     for (i, c) in value.char_indices() {
         let escaped = match c {
@@ -1422,24 +1464,29 @@ fn json_dataset<'a>(dataset: &'a RawDataset) -> Json<'a> {
 // retain the field buffer but sort each row independently.
 fn write_json_rows<'a>(out: &mut String, dataset: &'a RawDataset) {
     out.push('[');
-    let mut fields = Vec::with_capacity(dataset.columns.len() + 1);
+    let hashes: Vec<_> = std::iter::once(java_hash("_RowType_"))
+        .chain(dataset.columns.iter().map(|(id, _)| java_hash(id)))
+        .collect();
+    let mut fields = Vec::with_capacity(hashes.len());
     let mut first = true;
     let mut emit = |code: &'static str, values: Values<'a>, original: bool| {
         if !first {
             out.push(',');
         }
         first = false;
-        fields.push(("_RowType_", Json::Text(code.into())));
-        for (id, data_type, raw) in values.cells(dataset) {
+        fields.push((0, ("_RowType_", Json::Text(code.into()))));
+        for (index, (id, data_type, raw)) in values.cells(dataset).enumerate() {
             if original && matches!(raw, RawValue::Missing) {
                 continue;
             }
             if let Some(text) = scalar_text(data_type, Cell::of(raw).encoded(data_type)) {
-                fields.push((id, Json::Text(text)));
+                fields.push((index + 1, (id, Json::Text(text))));
             }
         }
-        fields = java_order(std::mem::take(&mut fields));
-        write_json_object(out, &fields);
+        let mask = java_bucket_mask(fields.len());
+        // Break ties in insertion order without allocating sort scratch space.
+        fields.sort_unstable_by_key(|&(index, _)| (hashes[index] & mask, index));
+        write_json_object(out, fields.iter().map(|(_, field)| field));
         fields.clear();
     };
     for row in driver_rows(dataset) {
@@ -2011,6 +2058,88 @@ mod tests {
         assert_eq!(decode("BLOB", "!"), None);
         assert_eq!(format_epoch(86_400_000.0, "DATE"), "19700102");
         assert_eq!(epoch_millis("19700102", "DATE"), Some(86_400_000));
+    }
+
+    #[test]
+    fn integer_shortcut_preserves_normalization_and_overflow() {
+        for bits in [32, 64] {
+            assert_eq!(java_integer("999999999", bits), "999999999");
+            assert_eq!(java_integer("1000000000", bits), "1000000000");
+            assert_eq!(java_integer("000001", bits), "1");
+            assert_eq!(java_integer("1,234", bits), "1234");
+        }
+        assert_eq!(java_integer("2147483648", 32), "0");
+        assert_eq!(java_integer("2147483648", 64), "2147483648");
+    }
+
+    #[test]
+    fn xml_spaces_and_controls_follow_driver_mode() {
+        let mut out = String::new();
+        escape_xml(&mut out, "한 글", false).unwrap();
+        escape_xml(&mut out, "\t\n\r&<>\"'", false).unwrap();
+        assert_eq!(out, "한 글\t\n\r&amp;&lt;&gt;&quot;&apos;");
+        let error = escape_xml(&mut out, "x\x1f", false).unwrap_err();
+        assert!(
+            matches!(error, Error::Encode { source: EncodeError::Message(m), .. }
+            if m == "character U+001F is not valid XML 1.0")
+        );
+        out.clear();
+        escape_xml(&mut out, "한 글\x1f", true).unwrap();
+        assert_eq!(out, "한&#32;글&#31;");
+    }
+
+    #[test]
+    fn json_escape_boundaries() {
+        for (value, expected) in [
+            ("한 글😀", "한 글😀"),
+            ("\x1f ", r"\u001F "),
+            ("\x7f", r"\u007F"),
+            ("\u{80}\u{9f}\u{a0}", "\\u0080\\u009F\u{a0}"),
+            (
+                "\u{1fff}\u{2000}\u{20ff}\u{2100}",
+                "\u{1fff}\\u2000\\u20FF\u{2100}",
+            ),
+        ] {
+            let mut out = String::new();
+            write_json_string(&mut out, value);
+            assert_eq!(out, format!("\"{expected}\""));
+        }
+    }
+
+    #[test]
+    fn json_rows_keep_collision_order_across_resize() {
+        let ids = ["q", "a", "BB", "Aa", "b", "c", "d", "e", "f", "g", "h", "i"];
+        let dataset = RawDataset {
+            id: "rows".into(),
+            columns: ids
+                .iter()
+                .map(|&id| (id.into(), WireType::String))
+                .collect(),
+            column_sizes: vec![],
+            column_meta: vec![],
+            const_columns: vec![],
+            const_column_sizes: vec![],
+            rows: [11, 12]
+                .map(|len| crate::RawRow {
+                    row_type: RowType::Normal,
+                    values: ids[..len]
+                        .iter()
+                        .map(|&id| (id.into(), RawValue::Text("x".into())))
+                        .collect(),
+                    original: None,
+                })
+                .into(),
+        };
+        let mut out = String::new();
+        write_json_rows(&mut out, &dataset);
+        let expected = [11, 12].map(|len| {
+            let mut fields = vec![("_RowType_", Json::Text("N".into()))];
+            fields.extend(ids[..len].iter().map(|&id| (id, Json::Text("x".into()))));
+            let mut row = String::new();
+            write_json_value(&mut row, &Json::Object(java_order(fields)));
+            row
+        });
+        assert_eq!(out, format!("[{}]", expected.join(",")));
     }
 
     #[test]

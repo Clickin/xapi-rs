@@ -91,18 +91,25 @@ impl JsonDepth {
         }
     }
     fn check(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        for byte in bytes {
+        let mut bytes = bytes.iter().copied();
+        loop {
+            let next = if self.in_string && !self.escaped {
+                bytes.find(|b| matches!(b, b'"' | b'\\'))
+            } else {
+                bytes.next()
+            };
+            let Some(byte) = next else { return Ok(()) };
             if self.in_string {
                 if self.escaped {
                     self.escaped = false;
-                } else if *byte == b'\\' {
+                } else if byte == b'\\' {
                     self.escaped = true;
-                } else if *byte == b'"' {
+                } else if byte == b'"' {
                     self.in_string = false;
                 }
                 continue;
             }
-            match *byte {
+            match byte {
                 b'"' => self.in_string = true,
                 b'{' | b'[' => {
                     self.depth += 1;
@@ -117,7 +124,6 @@ impl JsonDepth {
                 _ => {}
             }
         }
-        Ok(())
     }
 }
 
@@ -1114,7 +1120,7 @@ fn scalar(mut value: String) -> Result<XValue> {
     }
     if value.starts_with('"') {
         if !value.contains('\\') {
-            serde_json::from_str::<&str>(&value).map_err(json_error)?;
+            // RawValue already checked UTF-8 and rejected unescaped controls.
             value.pop();
             value.remove(0);
             return Ok(XValue::Text(value));
@@ -1144,5 +1150,56 @@ fn optimize_for<T: XapiRoot>(
         Ok(raw)
     } else {
         optimize_raw(raw, wire, limits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Limits, RawDocument};
+
+    #[test]
+    fn depth_skips_quoted_delimiters_across_reads() {
+        let input = br#"["abc\"[{\\",[]]"#;
+        for split in 0..=input.len() {
+            let mut depth = JsonDepth::new(2);
+            depth.check(&input[..split]).unwrap();
+            depth.check(&input[split..]).unwrap();
+            assert_eq!(depth.depth, 0);
+            assert!(!depth.in_string);
+        }
+        assert_eq!(
+            JsonDepth::new(1).check(input).unwrap_err().to_string(),
+            "limit exceeded: max_depth"
+        );
+    }
+
+    #[test]
+    fn raw_strings_are_validated_on_slice_and_reader() {
+        let input = r#"{"Parameters":{"s":" 한😀","empty":""}}"#.as_bytes();
+        for doc in [
+            decode_slice::<RawDocument>(input).unwrap(),
+            decode_stream::<RawDocument, _>(input, Limits::default(), false).unwrap(),
+        ] {
+            assert_eq!(doc.parameters[0].1, XValue::Text(" 한😀".into()));
+            assert_eq!(doc.parameters[1].1, XValue::Text(String::new()));
+        }
+        for (byte, message) in [
+            (0xff, "invalid unicode code point"),
+            (0x1f, "control character"),
+        ] {
+            let mut input = input.to_vec();
+            let space = input.iter().position(|&b| b == b' ').unwrap();
+            input[space] = byte;
+            for result in [
+                decode_slice::<RawDocument>(&input),
+                decode_stream::<RawDocument, _>(&input[..], Limits::default(), false),
+            ] {
+                assert!(
+                    matches!(result, Err(Error::Decode { source: DecodeError::Message(m), .. })
+                    if m.starts_with(&format!("invalid JSON: {message}")))
+                );
+            }
+        }
     }
 }

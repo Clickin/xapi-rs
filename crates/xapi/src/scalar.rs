@@ -188,6 +188,10 @@ pub(crate) fn decode_base64_in_place(
     if padding > 2 || bytes.len() / 4 * 3 - padding > max_bytes {
         return Err(DecodeError::Limit("max_blob_bytes"));
     }
+    if let Ok(decoded) = STANDARD.decode(&bytes) {
+        return Ok(decoded);
+    }
+    // Preserve the driver's precise errors for malformed input.
     let output_len = bytes.len() / 4 * 3 - padding;
     let mut write = 0;
     for index in 0..bytes.len() / 4 {
@@ -765,8 +769,23 @@ mod tests {
         assert_eq!(decode_base64_in_place("TQ==".into(), 1).unwrap(), b"M");
         assert_eq!(decode_base64_in_place("TWE=".into(), 2).unwrap(), b"Ma");
         assert_eq!(decode_base64_in_place("TWFu".into(), 3).unwrap(), b"Man");
-        assert!(decode_base64_in_place("TQ=".into(), 8).is_err());
-        assert!(decode_base64_in_place("T=Fu".into(), 8).is_err());
+        assert!(decode_base64_in_place(String::new(), 0).unwrap().is_empty());
+        for (input, expected) in [
+            ("TQ=", "invalid BLOB base64 length"),
+            ("T=Fu", "invalid BLOB base64"),
+            ("TR==", "invalid BLOB base64 padding"),
+            ("TWF=", "invalid BLOB base64 padding"),
+            ("TQ==TQ==", "invalid BLOB base64 padding"),
+        ] {
+            assert!(matches!(decode_base64_in_place(input.into(), 8),
+                Err(DecodeError::Message(m)) if m == expected));
+        }
+        for input in ["TQ==", "T===", "!!!!"] {
+            assert!(matches!(
+                decode_base64_in_place(input.into(), 0),
+                Err(DecodeError::Limit("max_blob_bytes"))
+            ));
+        }
     }
     #[test]
     fn default_limits_cover_the_32mb_blob_lexical_form() {
