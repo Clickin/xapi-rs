@@ -1,8 +1,8 @@
 use std::io::Read;
 
 use crate::{
-    DecodeError, Error, Format, Limits, RawDataset, RawDocument, RawRow, RawValue, Result, RowType,
-    WireType,
+    scalar::BlobDecoder, DecodeError, Error, Format, Limits, RawDataset, RawDocument, RawRow,
+    RawValue, Result, RowType, WireType, XapiRoot,
 };
 
 const RS: u8 = 0x1e;
@@ -15,15 +15,24 @@ pub fn decode_raw<R: Read>(
     limits: Limits,
     strict: bool,
 ) -> Result<RawDocument> {
+    decode_reader::<RawDocument, _>(input, format, limits, strict)
+}
+
+pub(crate) fn decode_reader<T: XapiRoot, R: Read>(
+    input: R,
+    format: Format,
+    limits: Limits,
+    strict: bool,
+) -> Result<RawDocument> {
     let mut bytes = Vec::new();
     input
         .take(limits.max_document_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(Error::from)?;
-    decode_slice(&bytes, format, limits, strict)
+    decode_slice::<T>(&bytes, format, limits, strict)
 }
 
-pub(crate) fn decode_slice(
+pub(crate) fn decode_slice<T: XapiRoot>(
     bytes: &[u8],
     format: Format,
     limits: Limits,
@@ -132,7 +141,18 @@ pub(crate) fn decode_slice(
         let mut values = Vec::with_capacity(width);
         for ((id, _), value) in current.columns.iter().zip(fields) {
             let text = std::str::from_utf8(value).unwrap_or_default();
-            values.push((id.clone(), scalar_for(text, profile)));
+            let value = if T::ssv_blob(&current.id, id) {
+                // decode_raw uses default limits and attaches the field path on failure.
+                let mut blob = BlobDecoder::new(Limits::default());
+                blob.reserve(text.as_bytes());
+                blob.push(text.as_bytes())
+                    .and_then(|_| blob.finish())
+                    .map(RawValue::Bytes)
+                    .unwrap_or_else(|_| scalar_for(text, profile))
+            } else {
+                scalar_for(text, profile)
+            };
+            values.push((id.clone(), value));
         }
         if kind == RowType::Original {
             if let Some(row) = current.rows.last_mut() {

@@ -1,9 +1,10 @@
+use crate::scalar::BlobDecoder;
 use std::borrow::Cow;
-use std::io::Read;
+use std::io::{BufRead, Read};
 
 use quick_xml::{
     escape::{resolve_predefined_entity, unescape},
-    events::{BytesStart, BytesText, Event},
+    events::{BytesStart, Event},
     Reader, XmlVersion,
 };
 
@@ -57,33 +58,47 @@ impl OrderedCells {
         self.fields = &[];
     }
 
-    fn push<T: XapiRoot>(
-        &mut self,
-        row: &mut RawRow,
+    fn wire<T: XapiRoot>(
+        &self,
+        row: &RawRow,
         original: bool,
         dataset: Option<&str>,
         columns: &[(String, WireType)],
-        cell: (Cow<'static, str>, RawValue),
-        limits: Limits,
-    ) -> Result<()> {
-        let (id, raw) = cell;
+        id: &str,
+    ) -> Option<WireType> {
         if let Some(field) = self
             .fields
             .get(self.values.len())
             .filter(|f| f.id == id && !original)
         {
-            let wire = if !self.has_blob || columns.is_empty() {
-                Some(field.wire)
-            } else {
-                crate::column_wire::<T>(
-                    dataset.unwrap_or_default(),
-                    columns,
-                    self.values.len(),
-                    &id,
-                )
-            };
-            self.values.push(optimize_for::<T>(raw, wire, limits)?);
-            return Ok(());
+            if !self.has_blob || columns.is_empty() {
+                return Some(field.wire);
+            }
+            return crate::column_wire::<T>(
+                dataset.unwrap_or_default(),
+                columns,
+                self.values.len(),
+                id,
+            );
+        }
+        let count = row.values.len() + self.values.len();
+        let index = if original {
+            row.original.as_ref().map_or(count, Vec::len)
+        } else {
+            count
+        };
+        dataset.and_then(|name| crate::column_wire::<T>(name, columns, index, id))
+    }
+
+    fn push(&mut self, row: &mut RawRow, original: bool, id: Cow<'static, str>, raw: RawValue) {
+        if !original
+            && self
+                .fields
+                .get(self.values.len())
+                .is_some_and(|f| f.id == id)
+        {
+            self.values.push(raw);
+            return;
         }
         if !self.fields.is_empty() {
             self.restore(row);
@@ -93,14 +108,14 @@ impl OrderedCells {
         } else {
             &mut row.values
         };
-        let wire =
-            dataset.and_then(|name| crate::column_wire::<T>(name, columns, target.len(), &id));
-        target.push((id.into_owned(), optimize_for::<T>(raw, wire, limits)?));
-        Ok(())
+        target.push((id.into_owned(), raw));
     }
 }
 
 trait Events {
+    fn blob_text(&mut self, _: &mut BlobDecoder) -> Result<usize> {
+        Ok(0)
+    }
     fn next<'a>(&'a mut self, buffer: &'a mut Vec<u8>) -> quick_xml::Result<Event<'a>>;
 }
 
@@ -111,6 +126,50 @@ impl Events for Reader<&[u8]> {
 }
 
 impl<R: Read> Events for Reader<std::io::BufReader<R>> {
+    fn blob_text(&mut self, blob: &mut BlobDecoder) -> Result<usize> {
+        let mut stream = self.stream();
+        let mut after_cr = false;
+        let mut consumed = 0;
+        loop {
+            let bytes = match stream.fill_buf() {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(DecodeError::message(format!(
+                        "malformed XML: {}",
+                        quick_xml::Error::from(e)
+                    ))
+                    .into())
+                }
+                Ok(bytes) => bytes,
+            };
+            if bytes.is_empty() || matches!(bytes[0], b'<' | b'&') {
+                return Ok(0);
+            }
+            // quick-xml reads text that is already buffered faster.
+            if consumed == 0 && bytes.contains(&b'<') {
+                return Ok(0);
+            }
+            // Leave split UTF-8 and malformed text to quick-xml.
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return Ok(consumed);
+            };
+            let end = text.find('<').unwrap_or(text.len());
+            let end = text[..end].find('&').unwrap_or(end);
+            let done = end < bytes.len();
+            let mut text = &text[..end];
+            if after_cr {
+                text = text.strip_prefix('\n').unwrap_or(text);
+            }
+            after_cr = text.ends_with('\r');
+            normalized(text, |piece| blob.push(piece.as_bytes()))?;
+            stream.consume(end);
+            consumed += end;
+            if done {
+                return Ok(0);
+            }
+        }
+    }
+
     fn next<'a>(&'a mut self, buffer: &'a mut Vec<u8>) -> quick_xml::Result<Event<'a>> {
         self.read_event_into(buffer)
     }
@@ -140,11 +199,17 @@ where
     let mut plan = None;
     let mut parameter_wire = None::<crate::WireType>;
     let mut value = String::new();
+    let mut blob = None;
     let mut depth = 0usize;
     let mut datasets = 0usize;
     let mut columns = 0usize;
     let mut rows = 0usize;
     loop {
+        let prefix = if let Some(blob) = &mut blob {
+            reader.blob_text(blob)?
+        } else {
+            0
+        };
         let encoding = reader.decoder();
         let event = reader.next(&mut buffer);
         if let Ok(event) = &event {
@@ -269,7 +334,26 @@ where
                     }
                     b"Col" if row.is_some() => {
                         let (id, null) = col_attrs(encoding, &start)?;
-                        value_target = Some((ordered.id(id), true, null))
+                        let id = ordered.id(id);
+                        // An ordered id without any BLOB column needs no lookup.
+                        let plain =
+                            !ordered.has_blob && !in_original && matches!(id, Cow::Borrowed(_));
+                        if !plain
+                            && !null
+                            && !T::schema().fields.is_empty()
+                            && ordered.wire::<T>(
+                                row.as_ref().unwrap(),
+                                in_original,
+                                dataset.as_deref(),
+                                &dataset_columns,
+                                &id,
+                            ) == Some(WireType::Blob)
+                        {
+                            blob = Some(BlobDecoder::new(limits));
+                        } else if blob.is_some() {
+                            blob = None;
+                        }
+                        value_target = Some((id, true, null))
                     }
                     b"Parameter" => {
                         value.clear();
@@ -278,11 +362,10 @@ where
                             .ok_or_else(|| {
                                 Error::from(DecodeError::message("parameter id is required"))
                             })?;
-                        value_target = Some((
-                            Cow::Owned(id.into_owned()),
-                            false,
-                            is_null(encoding, &start)?,
-                        ));
+                        let null = is_null(encoding, &start)?;
+                        blob = (!null && crate::parameter_wire::<T>(&id) == Some(WireType::Blob))
+                            .then(|| BlobDecoder::new(limits));
+                        value_target = Some((Cow::Owned(id.into_owned()), false, null));
                         parameter_wire = attr(encoding, &start, b"type")?
                             .as_deref()
                             .map(|wire| parse_wire(Some(wire)))
@@ -292,7 +375,20 @@ where
                 }
             }
             Ok(Event::Text(text)) if value_target.is_some() => {
-                append_text(&mut value, &text)?;
+                let decoded = text.decode().map_err(|error| {
+                    let mut message = format!("invalid XML text: {error}");
+                    // quick-xml only sees the suffix after the streamed prefix.
+                    if prefix != 0 {
+                        if let Err(e) = std::str::from_utf8(&text) {
+                            message = message.replace(
+                                &format!("index {}", e.valid_up_to()),
+                                &format!("index {}", prefix + e.valid_up_to()),
+                            );
+                        }
+                    }
+                    DecodeError::message(message)
+                })?;
+                append_normalized(&mut value, blob.as_mut(), &decoded)?;
                 if value.len() > limits.max_scalar_bytes {
                     return Err(Error::from(DecodeError::Limit("max_scalar_bytes")));
                 }
@@ -327,12 +423,10 @@ where
                 }
             }
             Ok(Event::CData(text)) if value_target.is_some() => {
-                append_normalized(
-                    &mut value,
-                    std::str::from_utf8(&text).map_err(|error| {
-                        Error::from(DecodeError::message(format!("invalid XML CDATA: {error}")))
-                    })?,
-                );
+                let text = std::str::from_utf8(&text).map_err(|error| {
+                    Error::from(DecodeError::message(format!("invalid XML CDATA: {error}")))
+                })?;
+                append_normalized(&mut value, blob.as_mut(), text)?;
                 if value.len() > limits.max_scalar_bytes {
                     return Err(Error::from(DecodeError::Limit("max_scalar_bytes")));
                 }
@@ -374,7 +468,7 @@ where
                             RawValue::Text(String::new())
                         };
                         let raw = optimize_for::<T>(raw, wire, limits)?;
-                        decoder.parameter(&id, &raw)?;
+                        decoder.parameter_owned(&id, raw)?;
                         decoder.parameter_wire(wire)?;
                     }
                     b"Row" => {
@@ -472,14 +566,19 @@ where
                             } else {
                                 RawValue::Text(String::new())
                             };
-                            ordered.push::<T>(
+                            let wire = ordered.wire::<T>(
                                 current,
                                 in_original,
                                 dataset.as_deref(),
                                 &dataset_columns,
-                                (ordered.id(id), raw),
-                                limits,
-                            )?;
+                                &id,
+                            );
+                            ordered.push(
+                                current,
+                                in_original,
+                                ordered.id(id),
+                                optimize_for::<T>(raw, wire, limits)?,
+                            );
                         }
                     }
                     _ => {}
@@ -491,31 +590,17 @@ where
                         if let Some((id, is_col, null)) = value_target.take() {
                             let raw = if null {
                                 RawValue::Null
+                            } else if let Some(blob) = blob.take() {
+                                RawValue::Bytes(blob.finish()?)
                             } else {
                                 RawValue::Text(std::mem::take(&mut value))
                             };
                             if is_col {
                                 if let Some(current) = row.as_mut() {
-                                    ordered.push::<T>(
-                                        current,
-                                        in_original,
-                                        dataset.as_deref(),
-                                        &dataset_columns,
-                                        (id, raw),
-                                        limits,
-                                    )?;
+                                    ordered.push(current, in_original, id, raw);
                                 }
                             } else {
-                                let wire = T::schema()
-                                    .fields
-                                    .iter()
-                                    .find(|field| {
-                                        field.kind == crate::RootFieldKind::Parameter
-                                            && field.id == id
-                                    })
-                                    .map(|field| field.wire);
-                                let raw = optimize_for::<T>(raw, wire, limits)?;
-                                decoder.parameter(&id, &raw)?;
+                                decoder.parameter_owned(&id, raw)?;
                                 decoder.parameter_wire(parameter_wire.take())?;
                             }
                         }
@@ -564,6 +649,12 @@ where
                 ))))
             }
             _ => {}
+        }
+        if let Some(blob) = &mut blob {
+            if !value.is_empty() {
+                blob.push(value.as_bytes())?;
+                value.clear();
+            }
         }
         buffer.clear();
     }
@@ -723,24 +814,32 @@ fn is_null(encoding: quick_xml::encoding::Decoder, start: &BytesStart<'_>) -> Re
         || attr(encoding, start, b"isNull")?.as_deref() == Some("true"))
 }
 
-fn append_text(value: &mut String, text: &BytesText<'_>) -> Result<()> {
-    let decoded = text
-        .decode()
-        .map_err(|error| Error::from(DecodeError::message(format!("invalid XML text: {error}"))))?;
-    // quick-xml reports references separately as GeneralRef.
-    append_normalized(value, &decoded);
+fn append_normalized(value: &mut String, blob: Option<&mut BlobDecoder>, text: &str) -> Result<()> {
+    if let Some(blob) = blob {
+        blob.reserve(text.as_bytes());
+        normalized(text, |piece| blob.push(piece.as_bytes()))?;
+    } else if !text.contains('\r') {
+        value.push_str(text);
+    } else {
+        normalized(text, |piece| {
+            value.push_str(piece);
+            Ok(())
+        })?;
+    }
     Ok(())
 }
 
-/// Applies XML line-ending normalization to raw text. Character references are
-/// read separately, so `&#13;` stays a carriage return.
-fn append_normalized(value: &mut String, mut text: &str) {
+/// Character references are read separately, so `&#13;` stays a carriage return.
+fn normalized(
+    mut text: &str,
+    mut push: impl FnMut(&str) -> std::result::Result<(), DecodeError>,
+) -> std::result::Result<(), DecodeError> {
     while let Some((head, tail)) = text.split_once('\r') {
-        value.push_str(head);
-        value.push('\n');
+        push(head)?;
+        push("\n")?;
         text = tail.strip_prefix('\n').unwrap_or(tail);
     }
-    value.push_str(text);
+    push(text)
 }
 
 /// Document-level rules the event reader leaves to its caller.

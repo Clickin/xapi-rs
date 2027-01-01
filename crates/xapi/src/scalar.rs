@@ -176,72 +176,163 @@ impl Blob {
     }
 }
 
+const BLOCK: usize = 4096;
+
+fn decoded_len(len: usize, padding: usize, max: usize) -> Result<usize, DecodeError> {
+    if !len.is_multiple_of(4) {
+        return Err(DecodeError::message("invalid BLOB base64 length"));
+    }
+    if padding > 2 || len / 4 * 3 - padding > max {
+        return Err(DecodeError::Limit("max_blob_bytes"));
+    }
+    Ok(len / 4 * 3 - padding)
+}
+
+fn padding(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rev()
+        .take(3)
+        .take_while(|byte| **byte == b'=')
+        .count()
+}
+
 pub(crate) fn decode_base64_in_place(
     value: String,
     max_bytes: usize,
 ) -> Result<Vec<u8>, DecodeError> {
-    let mut bytes = value.into_bytes();
-    if !bytes.len().is_multiple_of(4) {
-        return Err(DecodeError::message("invalid BLOB base64 length"));
-    }
-    let padding = bytes.iter().rev().take_while(|byte| **byte == b'=').count();
-    if padding > 2 || bytes.len() / 4 * 3 - padding > max_bytes {
-        return Err(DecodeError::Limit("max_blob_bytes"));
-    }
-    if let Ok(decoded) = STANDARD.decode(&bytes) {
-        return Ok(decoded);
-    }
-    // Preserve the driver's precise errors for malformed input.
-    let output_len = bytes.len() / 4 * 3 - padding;
-    let mut write = 0;
-    for index in 0..bytes.len() / 4 {
-        let offset = index * 4;
-        let chunk = [
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ];
-        let last = index + 1 == bytes.len() / 4;
-        let a =
-            base64_digit(chunk[0]).ok_or_else(|| DecodeError::message("invalid BLOB base64"))?;
-        let b =
-            base64_digit(chunk[1]).ok_or_else(|| DecodeError::message("invalid BLOB base64"))?;
-        let c = if chunk[2] == b'=' {
-            if !last || chunk[3] != b'=' {
-                return Err(DecodeError::message("invalid BLOB base64 padding"));
-            }
-            0
-        } else {
-            base64_digit(chunk[2]).ok_or_else(|| DecodeError::message("invalid BLOB base64"))?
-        };
-        let d = if chunk[3] == b'=' {
-            if !last {
-                return Err(DecodeError::message("invalid BLOB base64 padding"));
-            }
-            0
-        } else {
-            base64_digit(chunk[3]).ok_or_else(|| DecodeError::message("invalid BLOB base64"))?
-        };
-        if chunk[2] == b'=' && (b & 0x0F) != 0 || chunk[3] == b'=' && (c & 0x03) != 0 {
+    decode_bytes_in_place(value.into_bytes(), max_bytes)
+}
+
+pub(crate) fn decode_bytes_in_place(
+    mut bytes: Vec<u8>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, DecodeError> {
+    let len = decoded_len(bytes.len(), padding(&bytes), max_bytes)?;
+    let mut buf = [0; BLOCK / 4 * 3];
+    for offset in (0..bytes.len()).step_by(BLOCK) {
+        let end = (offset + BLOCK).min(bytes.len());
+        let block = &bytes[offset..end];
+        let n = STANDARD
+            .decode_slice(block, &mut buf)
+            .map_err(|_| base64_error(block))?;
+        // Padding is only valid at the end of the whole value.
+        if n < buf.len() && end < bytes.len() {
             return Err(DecodeError::message("invalid BLOB base64 padding"));
         }
-        if write < output_len {
-            bytes[write] = (a << 2) | (b >> 4);
-            write += 1;
+        let write = offset / 4 * 3;
+        bytes[write..write + n].copy_from_slice(&buf[..n]);
+    }
+    bytes.truncate(len);
+    // A large value must not keep its base64-sized allocation.
+    if bytes.capacity() - len >= BLOCK {
+        bytes.shrink_to_fit();
+    }
+    Ok(bytes)
+}
+
+/// Finds the driver's precise error in quads the base64 crate rejected.
+fn base64_error(bytes: &[u8]) -> DecodeError {
+    let invalid = || DecodeError::message("invalid BLOB base64");
+    let quads = bytes.as_chunks::<4>().0;
+    for (index, quad) in quads.iter().enumerate() {
+        let last = index + 1 == quads.len();
+        let [a, b, c, d] = quad.map(base64_digit);
+        if a.is_none() || b.is_none() {
+            return invalid();
         }
-        if write < output_len {
-            bytes[write] = (b << 4) | (c >> 2);
-            write += 1;
-        }
-        if write < output_len {
-            bytes[write] = (c << 6) | d;
-            write += 1;
+        match (c, d) {
+            (Some(_), Some(_)) => {}
+            (Some(_), None) if quad[3] == b'=' && last => {}
+            (None, None) if quad[2..] == *b"==" && last => {}
+            (None, _) if quad[2] != b'=' => return invalid(),
+            (Some(_), None) if quad[3] != b'=' => return invalid(),
+            _ => break,
         }
     }
-    bytes.truncate(output_len);
-    bytes.shrink_to_fit();
-    Ok(bytes)
+    DecodeError::message("invalid BLOB base64 padding")
+}
+
+/// Decodes base64 that arrives in pieces.
+pub(crate) struct BlobDecoder {
+    out: Vec<u8>,
+    quad: [u8; 4],
+    len: usize,
+    padding: usize,
+    limits: Limits,
+    // Length and limit errors take precedence, so this waits for the end.
+    error: Option<DecodeError>,
+}
+
+impl BlobDecoder {
+    pub(crate) fn new(limits: Limits) -> Self {
+        Self {
+            out: Vec::new(),
+            quad: [0; 4],
+            len: 0,
+            padding: 0,
+            limits,
+            error: None,
+        }
+    }
+
+    pub(crate) fn reserve(&mut self, text: &[u8]) {
+        if self.len == 0 && text.len() <= self.limits.max_scalar_bytes {
+            let size = text.len() / 4 * 3;
+            if size.saturating_sub(padding(text)) <= self.limits.max_blob_bytes {
+                self.out.reserve_exact(size);
+            }
+        }
+    }
+
+    pub(crate) fn push(&mut self, mut bytes: &[u8]) -> Result<(), DecodeError> {
+        let used = self.len % 4;
+        self.len += bytes.len();
+        if self.len > self.limits.max_scalar_bytes {
+            return Err(DecodeError::Limit("max_scalar_bytes"));
+        }
+        let pad = padding(bytes);
+        self.padding = if pad == bytes.len() {
+            self.padding + pad
+        } else {
+            pad
+        };
+        let complete = self.len.is_multiple_of(4);
+        let pad = if complete { self.padding.min(2) } else { 0 };
+        if self.len / 4 * 3 - pad > self.limits.max_blob_bytes {
+            return Err(DecodeError::Limit("max_blob_bytes"));
+        }
+        if used > 0 {
+            let (head, rest) = bytes.split_at(bytes.len().min(4 - used));
+            self.quad[used..used + head.len()].copy_from_slice(head);
+            if used + head.len() < 4 {
+                return Ok(());
+            }
+            self.quads(&self.quad.clone());
+            bytes = rest;
+        }
+        let (quads, rest) = bytes.split_at(bytes.len() / 4 * 4);
+        quads.chunks(BLOCK).for_each(|block| self.quads(block));
+        self.quad[..rest.len()].copy_from_slice(rest);
+        Ok(())
+    }
+
+    fn quads(&mut self, block: &[u8]) {
+        if self.error.is_some() {
+            return;
+        }
+        // Earlier padding leaves the output off a three-byte boundary.
+        if !self.out.len().is_multiple_of(3) {
+            self.error = Some(DecodeError::message("invalid BLOB base64 padding"));
+        } else if STANDARD.decode_vec(block, &mut self.out).is_err() {
+            self.error = Some(base64_error(block));
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<Vec<u8>, DecodeError> {
+        decoded_len(self.len, self.padding, self.limits.max_blob_bytes)?;
+        self.error.map_or(Ok(self.out), Err)
+    }
 }
 
 fn base64_digit(byte: u8) -> Option<u8> {
@@ -766,7 +857,11 @@ mod tests {
 
     #[test]
     fn in_place_base64_decode_preserves_padding_rules() {
-        assert_eq!(decode_base64_in_place("TQ==".into(), 1).unwrap(), b"M");
+        let text = String::from("TQ==");
+        let ptr = text.as_ptr();
+        let decoded = decode_base64_in_place(text, 1).unwrap();
+        assert_eq!(decoded, b"M");
+        assert_eq!(decoded.as_ptr(), ptr);
         assert_eq!(decode_base64_in_place("TWE=".into(), 2).unwrap(), b"Ma");
         assert_eq!(decode_base64_in_place("TWFu".into(), 3).unwrap(), b"Man");
         assert!(decode_base64_in_place(String::new(), 0).unwrap().is_empty());

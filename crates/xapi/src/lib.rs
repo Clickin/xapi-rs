@@ -76,6 +76,14 @@ pub fn raw_take(row: &mut Vec<(String, RawValue)>, id: &str) -> RawValue {
         .unwrap_or(RawValue::Missing)
 }
 
+fn parameter_wire<T: XapiRoot>(id: &str) -> Option<WireType> {
+    T::schema()
+        .fields
+        .iter()
+        .find(|field| field.kind == RootFieldKind::Parameter && field.id == id)
+        .map(|field| field.wire)
+}
+
 fn column_wire<T: XapiRoot>(
     dataset: &str,
     columns: &[(String, WireType)],
@@ -282,6 +290,10 @@ impl CodecBuilder {
 pub trait XapiRoot: Sized + Send + Sync + 'static {
     type Decoder: XapiRootDecoder<Self>;
     fn schema() -> &'static RootSchema<Self>;
+    #[doc(hidden)]
+    fn ssv_blob(_dataset: &str, _column: &str) -> bool {
+        false
+    }
     fn dataset_wire(dataset: &str, column: &str) -> Option<WireType> {
         let _ = (dataset, column);
         None
@@ -326,6 +338,10 @@ pub trait XapiRootDecoder<T>: Sized {
         Ok(())
     }
     fn parameter(&mut self, id: &str, value: &RawValue) -> Result<()>;
+    #[doc(hidden)]
+    fn parameter_owned(&mut self, id: &str, value: RawValue) -> Result<()> {
+        self.parameter(id, &value)
+    }
     fn parameter_wire(&mut self, wire: Option<WireType>) -> Result<()> {
         let _ = wire;
         Ok(())
@@ -363,6 +379,14 @@ pub trait XapiRow: Sized + Send + Sync {
     }
 
     fn schema() -> &'static RowSchema<Self>;
+    #[doc(hidden)]
+    fn ssv_blob(_column: &str) -> bool {
+        false
+    }
+    #[doc(hidden)]
+    fn decode_moving_blobs(row: &mut Vec<(String, RawValue)>) -> Result<Self> {
+        Self::decode_raw(row)
+    }
     fn decode_raw(row: &[(String, RawValue)]) -> Result<Self>;
     fn decode_raw_with_limits(row: &[(String, RawValue)], limits: Limits) -> Result<Self> {
         let _ = limits;
@@ -438,7 +462,7 @@ where
             T::decode_raw(binary::decode_raw(reader, limits, strict)?)
         }
         Format::XPlatformSsv | Format::NexacroSsv => {
-            let document = ssv::decode_raw(reader, format, limits, strict)?;
+            let document = ssv::decode_reader::<T, _>(reader, format, limits, strict)?;
             T::decode_raw(document)
         }
     }
@@ -479,9 +503,12 @@ fn validate_limits(document: &RawDocument, limits: Limits) -> Result<()> {
 pub fn from_slice<T: XapiRoot>(bytes: &[u8], format: Format) -> Result<T> {
     match format {
         Format::NexacroJson10 => json::decode_slice(bytes),
-        Format::XPlatformSsv | Format::NexacroSsv => {
-            T::decode_raw(ssv::decode_slice(bytes, format, Limits::default(), false)?)
-        }
+        Format::XPlatformSsv | Format::NexacroSsv => T::decode_raw(ssv::decode_slice::<T>(
+            bytes,
+            format,
+            Limits::default(),
+            false,
+        )?),
         Format::NexacroBinary5000 | Format::XPlatformBinary5000 => {
             T::decode_raw(binary::decode_slice(bytes, Limits::default())?)
         }

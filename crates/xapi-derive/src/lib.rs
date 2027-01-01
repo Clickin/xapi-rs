@@ -106,6 +106,8 @@ fn row_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2::
     let mut schemas = Vec::new();
     let mut decoders = Vec::new();
     let mut owned_decoders = Vec::new();
+    let mut moving_decoders = Vec::new();
+    let mut blobs = Vec::new();
     let mut encoders = Vec::new();
     let mut xml_fields = Vec::new();
     let mut borrowed_slots = Vec::new();
@@ -267,6 +269,23 @@ fn row_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2::
             decoders.push(quote!(let #field: #ty = <#ty as ::xapi::XapiField>::decode_field_with_limits(#slot.as_deref().unwrap_or(&::xapi::RawValue::Missing), #wire, limits).map_err(|source| ::xapi::Error::Decode { path: ::xapi::Path::new(concat!(stringify!(#name), ".", #id)), source })?;));
             owned_decoders.push(quote!(let #field: #ty = <#ty as ::xapi::XapiField>::decode_field_owned(#slot.take().unwrap_or(::xapi::RawValue::Missing), #wire, limits).map_err(|source| ::xapi::Error::Decode { path: ::xapi::Path::new(concat!(stringify!(#name), ".", #id)), source })?;));
         }
+        let borrowed = decoders.last().unwrap();
+        if type_is_blob(ty) {
+            blobs.push(id.clone());
+            let owned = owned_decoders.last().unwrap();
+            moving_decoders.push(quote! {
+                let #field = if matches!(#slot, Some(::xapi::RawValue::Bytes(_))) {
+                    #owned
+                    #field
+                } else {
+                    let #slot = #slot.as_ref();
+                    #borrowed
+                    #field
+                };
+            });
+        } else {
+            moving_decoders.push(quote!(let #slot = #slot.as_ref(); #borrowed));
+        }
         if !is_const {
             xml_fields.push(quote!(sink.field(#id,#wire,&self.#field)?;));
             encoders.push(quote!((#id.to_owned(), <#ty as ::xapi::XapiField>::encode_field(&self.#field, #wire)?)));
@@ -317,7 +336,18 @@ fn row_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2::
             Ok(())
         }
     };
+    let moving = (!blobs.is_empty()).then(|| quote! {
+        fn ssv_blob(column: &str) -> bool { matches!(column, #(#blobs)|*) }
+        fn decode_moving_blobs(row: &mut Vec<(String, ::xapi::RawValue)>) -> ::xapi::Result<Self> {
+            let strict = false;
+            let limits = ::xapi::Limits::default();
+            let row = ::std::mem::take(row);
+            #owned_dispatch
+            #(#moving_decoders)* Ok(Self { #(#field_names),* })
+        }
+    });
     Ok(quote! { impl ::xapi::XapiRow for #name {
+        #moving
         fn encode_xml_fields(&self,sink:&mut ::xapi::driver::XmlOutput<'_>)->::xapi::Result<()> { #(#xml_fields)* Ok(()) }
         fn derived_schema() -> bool { true }
         fn schema() -> &'static ::xapi::RowSchema<Self> { static FIELDS: &[::xapi::FieldSchema] = &[#(#schemas),*]; static SCHEMA: ::xapi::RowSchema<#name> = ::xapi::RowSchema { fields: FIELDS, marker: ::std::marker::PhantomData }; &SCHEMA }
@@ -353,6 +383,7 @@ fn root_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2:
     let mut decoder_fields = Vec::new();
     let mut decoder_init = Vec::new();
     let mut parameter_arms = Vec::new();
+    let mut blob_parameter_arms = Vec::new();
     let mut dataset_begin_arms = Vec::new();
     let mut dataset_arms = Vec::new();
     let mut ordered_arms = Vec::new();
@@ -365,6 +396,7 @@ fn root_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2:
     let mut xml_datasets = Vec::new();
     let mut direct_xml = true;
     let mut dataset_wire_arms = Vec::new();
+    let mut ssv_blob_arms = Vec::new();
     let mut dataset_blob_arms = Vec::new();
     let mut dataset_const_arms = Vec::new();
     decoder_fields.push(quote!(pub strict: bool));
@@ -418,6 +450,12 @@ fn root_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2:
             decoder_fields.push(quote!(pub #field: Option<#ty>));
             decoder_init.push(quote!(#field: None));
             decoder_finish.push(quote!(#field: self.#field.ok_or_else(|| ::xapi::Error::from(::xapi::DecodeError::message(concat!("missing parameter: ", #id))))?));
+            if type_is_blob(ty) {
+                blob_parameter_arms.push(quote!(#id if matches!(value, ::xapi::RawValue::Bytes(_)) => {
+                    self.#field = Some(<#ty as ::xapi::XapiField>::decode_field_owned(value, #wire, self.limits).map_err(|source| ::xapi::Error::Decode { path: ::xapi::Path::new(concat!(stringify!(#name), ".", #id)), source })?);
+                    Ok(())
+                }));
+            }
             parameter_arms.push(quote!(#id => { self.#field = Some(<#ty as ::xapi::XapiField>::decode_field_with_limits(value, #wire, self.limits).map_err(|source| ::xapi::Error::Decode { path: ::xapi::Path::new(concat!(stringify!(#name), ".", #id)), source })?); }));
             decoders.push(quote!(let #field: #ty = <#ty as ::xapi::XapiField>::decode_field(::xapi::raw_get(&document.parameters, #id), #wire).map_err(|source| ::xapi::Error::Decode { path: ::xapi::Path::new(concat!(stringify!(#name), ".", #id)), source })?;));
             encoders.push(quote!(parameters.push((#id.to_owned(), <#ty as ::xapi::XapiField>::encode_field(&self.#field, #wire)?));));
@@ -461,7 +499,7 @@ fn root_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2:
                     };
                     self.#field.push(::xapi::Tracked { row_type, current, original });
                 }));
-                decoders.push(quote!(let #field: #ty = match document.datasets.iter().find(|dataset| dataset.id == #id) { Some(dataset) => dataset.rows.iter().map(|raw| { let current = <#row_ty as ::xapi::XapiRow>::decode_raw(&raw.values)?; let original = match raw.original.as_ref() { Some(row) => Some(Box::new(<#row_ty as ::xapi::XapiRow>::decode_raw(row)?)), None => None }; Ok(::xapi::Tracked { row_type: raw.row_type, current, original }) }).collect::<::xapi::Result<Vec<_>>>()?, None => Vec::new() };));
+                decoders.push(quote!(let #field: #ty = match document.datasets.iter_mut().find(|dataset| dataset.id == #id) { Some(dataset) => dataset.rows.iter_mut().map(|raw| { let current = <#row_ty as ::xapi::XapiRow>::decode_moving_blobs(&mut raw.values)?; let original = match raw.original.as_mut() { Some(row) => Some(Box::new(<#row_ty as ::xapi::XapiRow>::decode_moving_blobs(row)?)), None => None }; Ok(::xapi::Tracked { row_type: raw.row_type, current, original }) }).collect::<::xapi::Result<Vec<_>>>()?, None => Vec::new() };));
                 stream_datasets.push(quote!(sink.dataset_begin(#id, <#row_ty as ::xapi::XapiRow>::schema().fields)?; for tracked in &self.#field { sink.row(::xapi::RawRow { row_type: tracked.row_type, values: <#row_ty as ::xapi::XapiRow>::encode_raw(&tracked.current)?, original: match tracked.original.as_ref() { Some(original) => Some(<#row_ty as ::xapi::XapiRow>::encode_raw(original)?), None => None } })?; } sink.dataset_end()?;));
                 let rows = quote!(self.#field.iter().map(|tracked| Ok(::xapi::RawRow { row_type: tracked.row_type, values: <#row_ty as ::xapi::XapiRow>::encode_raw(&tracked.current)?, original: match tracked.original.as_ref() { Some(original) => Some(<#row_ty as ::xapi::XapiRow>::encode_raw(original)?), None => None } })).collect::<::xapi::Result<Vec<_>>>()?);
                 (row_ty, rows)
@@ -496,11 +534,12 @@ fn root_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2:
                         .map_err(|error| error.prepend_path(format!(concat!(stringify!(#name), ".", #id, "[{}]"), row_index)))?;
                     self.#field.push(row);
                 }));
-                decoders.push(quote!(let #field: #ty = match document.datasets.iter().find(|dataset| dataset.id == #id) { Some(dataset) => dataset.rows.iter().map(|raw| <#row_ty as ::xapi::XapiRow>::decode_raw(&raw.values)).collect::<::xapi::Result<Vec<_>>>()?, None => Vec::new() };));
+                decoders.push(quote!(let #field: #ty = match document.datasets.iter_mut().find(|dataset| dataset.id == #id) { Some(dataset) => dataset.rows.iter_mut().map(|raw| <#row_ty as ::xapi::XapiRow>::decode_moving_blobs(&mut raw.values)).collect::<::xapi::Result<Vec<_>>>()?, None => Vec::new() };));
                 stream_datasets.push(quote!(sink.dataset_begin(#id, <#row_ty as ::xapi::XapiRow>::schema().fields)?; for row in &self.#field { sink.row(::xapi::RawRow { row_type: ::xapi::RowType::Normal, values: <#row_ty as ::xapi::XapiRow>::encode_raw(row)?, original: None })?; } sink.dataset_end()?;));
                 let rows = quote!(self.#field.iter().map(|row| Ok(::xapi::RawRow { row_type: ::xapi::RowType::Normal, values: <#row_ty as ::xapi::XapiRow>::encode_raw(row)?, original: None })).collect::<::xapi::Result<Vec<_>>>()?);
                 (row_ty, rows)
             };
+            ssv_blob_arms.push(quote!(#id => <#row_ty as ::xapi::XapiRow>::ssv_blob(column)));
             encoders.push(quote! {
                 {
                     let mut dataset = ::xapi::RawDataset {
@@ -549,6 +588,9 @@ fn root_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2:
                 }
                 Ok(())
             }
+            fn parameter_owned(&mut self, id: &str, value: ::xapi::RawValue) -> ::xapi::Result<()> {
+                match id { #(#blob_parameter_arms,)* _ => self.parameter(id, &value) }
+            }
             fn parameter(&mut self, id: &str, value: &::xapi::RawValue) -> ::xapi::Result<()> { match id { #(#parameter_arms,)* _ => { if self.strict { return Err(::xapi::Error::from(::xapi::DecodeError::message(format!("unknown parameter: {id}")))); } } } Ok(()) }
             fn dataset_begin(&mut self, dataset: &str) -> ::xapi::Result<()> { match dataset { #(#dataset_begin_arms,)* _ => { if self.strict { return Err(::xapi::Error::from(::xapi::DecodeError::message(format!("unknown dataset: {dataset}")))); } } } Ok(()) }
             fn dataset_columns(&mut self, dataset: &str, columns: &[(String, ::xapi::WireType)]) -> ::xapi::Result<()> {
@@ -582,10 +624,11 @@ fn root_impl(input: &DeriveInput, name: &syn::Ident) -> syn::Result<proc_macro2:
         type Decoder = #decoder_name;
         #xml_body
         fn decoder(strict: bool, limits: ::xapi::Limits) -> Self::Decoder { #decoder_name { #(#decoder_init),* } }
+        fn ssv_blob(dataset: &str, column: &str) -> bool { match dataset { #(#ssv_blob_arms,)* _ => false } }
         fn dataset_wire(dataset: &str, column: &str) -> Option<::xapi::WireType> { match dataset { #(#dataset_wire_arms,)* _ => None } }
         fn dataset_has_blob(dataset: &str) -> bool { match dataset { #(#dataset_blob_arms,)* _ => false } }
         fn schema() -> &'static ::xapi::RootSchema<Self> { static FIELDS: &[::xapi::RootFieldSchema] = &[#(#schemas),*]; static SCHEMA: ::xapi::RootSchema<#name> = ::xapi::RootSchema { fields: FIELDS, marker: ::std::marker::PhantomData }; &SCHEMA }
-        fn decode_raw(document: ::xapi::RawDocument) -> ::xapi::Result<Self> { #(#decoders)* Ok(Self { #(#field_names),* }) }
+        fn decode_raw(mut document: ::xapi::RawDocument) -> ::xapi::Result<Self> { #(#decoders)* Ok(Self { #(#field_names),* }) }
         fn encode_raw(&self) -> ::xapi::Result<::xapi::RawDocument> { let mut parameters = Vec::new(); let mut datasets = Vec::new(); #(#encoders)* Ok(::xapi::RawDocument { parameters, parameter_wires: Vec::new(), datasets }) }
         fn encode_stream(&self, sink: &mut dyn ::xapi::XapiEncodeSink) -> ::xapi::Result<()> { sink.begin()?; #(#stream_parameters)* #(#stream_datasets)* sink.end() }
     } })
