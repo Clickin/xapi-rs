@@ -16,8 +16,8 @@ use std::{borrow::Cow, fmt::Write as _, io::Write};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 use crate::{
-    EncodeError, Error, RawDataset, RawDocument, RawValue, Result, RowType, WireType, XapiField,
-    XapiRoot, XapiRow,
+    EncodeError, Error, FieldSchema, Format, RawDataset, RawDocument, RawValue, Result, RowType,
+    WireType, XapiField, XapiRoot, XapiRow,
 };
 
 // ------------------------------------------------------------------- types
@@ -874,6 +874,8 @@ fn encode_xml<'a, T: XapiRoot>(
         writer,
         xplatform,
         error: None,
+        target: Target::Xml,
+        has_dataset: false,
     };
     if !value.encode_xml_body(&mut sink)? {
         return xml_document(sink.out, &value.encode_raw()?, xplatform);
@@ -885,32 +887,186 @@ fn encode_xml<'a, T: XapiRoot>(
     Ok(())
 }
 
+pub(crate) fn encode_typed<T: XapiRoot>(value: &T, format: Format) -> Result<Vec<u8>> {
+    let mut text = String::new();
+    let mut sink = XmlOutput {
+        out: &mut text,
+        writer: None,
+        xplatform: format == Format::XPlatformSsv,
+        error: None,
+        has_dataset: false,
+        target: match format {
+            Format::NexacroJson10 => Target::Json(Default::default()),
+            Format::NexacroSsv | Format::XPlatformSsv => Target::Ssv,
+            Format::NexacroBinary5000 | Format::XPlatformBinary5000 => {
+                Target::Binary(BinaryOut(Vec::new()), BinaryOut(Vec::new()))
+            }
+            _ => unreachable!(),
+        },
+    };
+    if !value.encode_xml_body(&mut sink)? {
+        let document = value.encode_raw()?;
+        return match sink.target {
+            Target::Ssv => encode_ssv(&document, sink.xplatform),
+            Target::Binary(..) => encode_binary(&document),
+            Target::Json(_) => Ok(encode_json(&document)),
+            Target::Xml => unreachable!(),
+        };
+    }
+    if let Some(error) = sink.error {
+        return Err(error);
+    }
+    match sink.target {
+        Target::Binary(out, _) => return Ok(out.0),
+        Target::Ssv if !sink.xplatform => text.push(RECORD),
+        Target::Json(json) => {
+            if sink.has_dataset {
+                text.push_str("],");
+            }
+            write_json_members(&mut text, json_root(&json.parameters).iter());
+            text.push('}');
+        }
+        _ => {}
+    }
+    Ok(text.into_bytes())
+}
+
+enum Target {
+    Xml,
+    Ssv,
+    Binary(BinaryOut, BinaryOut),
+    Json(JsonOutput),
+}
+
+// Keep the visitor name and signatures used by previously generated derives.
 #[doc(hidden)]
 pub struct XmlOutput<'a> {
     out: &'a mut String,
     writer: Option<&'a mut dyn Write>,
     xplatform: bool,
-    // As in encode_raw, field conversion errors precede XML validation errors.
+    target: Target,
+    has_dataset: bool,
+    // As in encode_raw, field conversion errors precede format errors.
     error: Option<Error>,
 }
 
 impl XmlOutput<'_> {
     pub fn begin(&mut self, parameters: Vec<(String, RawValue)>) {
-        self.error = xml_header(
-            self.out,
-            &RawDocument {
-                parameters,
-                ..Default::default()
-            },
-            self.xplatform,
-        )
-        .err();
+        let document = RawDocument {
+            parameters,
+            ..Default::default()
+        };
+        self.error = match &mut self.target {
+            Target::Xml => xml_header(self.out, &document, self.xplatform).err(),
+            Target::Ssv => ssv_header(&document, self.xplatform)
+                .map(|out| *self.out = out)
+                .err(),
+            Target::Binary(out, _) => binary_header(&document).map(|header| *out = header).err(),
+            Target::Json(json) => {
+                self.out.push('{');
+                json.parameters = document;
+                None
+            }
+        };
     }
 
     pub fn dataset<R: XapiRow + 'static>(&mut self, id: &str, rows: &[R]) -> Result<()> {
         let fields = R::schema().fields;
+        if matches!(self.target, Target::Xml) {
+            self.xml_dataset_header(id, fields, rows.len());
+        } else if self.error.is_none() {
+            // Only the metadata is needed by the raw header writers. Derived IDs are unique.
+            let dataset = RawDataset {
+                id: id.to_owned(),
+                columns: fields.iter().map(|f| (f.id.to_owned(), f.wire)).collect(),
+                column_sizes: fields
+                    .iter()
+                    .map(|f| f.size.map(|s| s.to_string()))
+                    .collect(),
+                column_meta: Vec::new(),
+                const_columns: Vec::new(),
+                const_column_sizes: Vec::new(),
+                rows: Vec::new(),
+            };
+            self.error = match &mut self.target {
+                Target::Ssv => {
+                    if self.has_dataset {
+                        self.out.push(RECORD);
+                    }
+                    ssv_dataset_header(self.out, &dataset).err()
+                }
+                Target::Binary(out, body) => binary_dataset_header(out, &dataset)
+                    .map(|header| *body = header)
+                    .err(),
+                Target::Json(json) => {
+                    // Datasets sorts first at the root and Rows last in each dataset.
+                    self.out.push_str(if self.has_dataset {
+                        ","
+                    } else {
+                        "\"Datasets\":["
+                    });
+                    self.out.push('{');
+                    write_json_members(self.out, json_dataset_fields(&dataset).iter());
+                    if !rows.is_empty() {
+                        self.out.push_str(",\"Rows\":[");
+                        json.hashes = json_hashes(&dataset);
+                        json.columns = fields;
+                    }
+                    None
+                }
+                Target::Xml => unreachable!(),
+            };
+            self.has_dataset = true;
+        }
+        for (index, row) in rows.iter().enumerate() {
+            if self.error.is_none() {
+                match &mut self.target {
+                    Target::Ssv => self.out.push('N'),
+                    Target::Binary(_, body) => {
+                        body.0.clear();
+                        body.u16(1);
+                        body.u16(fields.len() as u16);
+                    }
+                    Target::Json(json) => {
+                        if index > 0 {
+                            self.out.push(',');
+                        }
+                        json.begin_row();
+                    }
+                    Target::Xml => self.out.push_str("\t\t\t<Row>\n"),
+                }
+            }
+            row.encode_xml_fields(self)?;
+            if self.error.is_some() {
+                continue;
+            }
+            match &mut self.target {
+                Target::Ssv => self.out.push(RECORD),
+                Target::Binary(out, body) => self.error = out.bytes(&body.0).err(),
+                Target::Json(json) => json.end_row(self.out),
+                Target::Xml => {
+                    self.out.push_str("\t\t\t</Row>\n");
+                    if let Some(writer) = &mut self.writer {
+                        if self.out.len() >= 8192 {
+                            writer.write_all(self.out.as_bytes())?;
+                            self.out.clear();
+                        }
+                    }
+                }
+            }
+        }
+        match &mut self.target {
+            Target::Binary(out, _) => out.u32(0),
+            Target::Json(_) => self.out.push_str(if rows.is_empty() { "}" } else { "]}" }),
+            Target::Xml => self.out.push_str("\t\t</Rows>\n\t</Dataset>\n"),
+            Target::Ssv => {}
+        }
+        Ok(())
+    }
+
+    fn xml_dataset_header(&mut self, id: &str, fields: &[FieldSchema], rows: usize) {
         if self.writer.is_none() {
-            reserve_xml_rows(self.out, fields.len(), rows.len());
+            reserve_xml_rows(self.out, fields.len(), rows);
         }
         if self.error.is_none() {
             self.out.push_str("\t<Dataset id=\"");
@@ -932,36 +1088,34 @@ impl XmlOutput<'_> {
             }
             self.out.push_str("\t\t</ColumnInfo>\n\t\t<Rows>\n");
         }
-        for row in rows {
-            if self.error.is_none() {
-                self.out.push_str("\t\t\t<Row>\n");
-            }
-            row.encode_xml_fields(self)?;
-            if self.error.is_some() {
-                continue;
-            }
-            self.out.push_str("\t\t\t</Row>\n");
-            if let Some(writer) = &mut self.writer {
-                if self.out.len() >= 8192 {
-                    writer.write_all(self.out.as_bytes())?;
-                    self.out.clear();
-                }
-            }
-        }
-        self.out.push_str("\t\t</Rows>\n\t</Dataset>\n");
-        Ok(())
     }
 
     pub fn field<F: XapiField>(&mut self, id: &str, wire: WireType, value: &F) -> Result<()> {
         if wire == WireType::Blob {
             if let Some(bytes) = value.xml_blob() {
-                if self.error.is_none() {
-                    self.error = xml_open_cell(self.out, id, false, self.xplatform).err();
-                    if self.error.is_none() {
-                        // Standard base64 contains no XML metacharacters.
-                        self.out.reserve(bytes.len().div_ceil(3) * 4 + 64);
+                if self.error.is_some() {
+                    return Ok(());
+                }
+                match &mut self.target {
+                    Target::Binary(_, body) => self.error = body.blob(bytes).err(),
+                    Target::Ssv => {
+                        self.out.push(UNIT);
                         STANDARD.encode_string(bytes, self.out);
-                        self.out.push_str("</Col>\n");
+                    }
+                    Target::Json(json) => {
+                        let start = json.values.len();
+                        STANDARD.encode_string(bytes, &mut json.values);
+                        json.fields.push((json.index, start..json.values.len()));
+                        json.index += 1;
+                    }
+                    Target::Xml => {
+                        self.error = xml_open_cell(self.out, id, false, self.xplatform).err();
+                        if self.error.is_none() {
+                            // Standard base64 contains no XML metacharacters.
+                            self.out.reserve(bytes.len().div_ceil(3) * 4 + 64);
+                            STANDARD.encode_string(bytes, self.out);
+                            self.out.push_str("</Col>\n");
+                        }
                     }
                 }
                 return Ok(());
@@ -975,7 +1129,21 @@ impl XmlOutput<'_> {
             Cell::of(&raw)
         };
         if self.error.is_none() {
-            self.error = xml_cell(self.out, id, wire.as_str(), cell, self.xplatform, false).err();
+            let ty = wire.as_str();
+            self.error = match &mut self.target {
+                Target::Xml => xml_cell(self.out, id, ty, cell, self.xplatform, false).err(),
+                Target::Ssv => {
+                    self.out.push(UNIT);
+                    ssv_typed_cell(ty, cell.encoded(ty), self.xplatform)
+                        .map(|text| self.out.push_str(&text))
+                        .err()
+                }
+                Target::Binary(_, body) => binary_value(body, ty, &cell.encoded(ty)).err(),
+                Target::Json(json) => {
+                    json.push(scalar_text(ty, cell.encoded(ty)).as_deref());
+                    None
+                }
+            };
         }
         Ok(())
     }
@@ -1302,6 +1470,11 @@ fn write_json_value(out: &mut String, value: &Json) {
 
 fn write_json_object<'a>(out: &mut String, fields: impl Iterator<Item = &'a (&'a str, Json<'a>)>) {
     out.push('{');
+    write_json_members(out, fields);
+    out.push('}');
+}
+
+fn write_json_members<'a>(out: &mut String, fields: impl Iterator<Item = &'a (&'a str, Json<'a>)>) {
     for (index, (key, item)) in fields.enumerate() {
         if index > 0 {
             out.push(',');
@@ -1310,7 +1483,6 @@ fn write_json_object<'a>(out: &mut String, fields: impl Iterator<Item = &'a (&'a
         out.push(':');
         write_json_value(out, item);
     }
-    out.push('}');
 }
 
 /// Escapes like json-simple's `JSONValue.escape`: `/` is escaped,
@@ -1364,6 +1536,12 @@ pub fn write_json<W: Write>(mut output: W, document: &RawDocument) -> Result<()>
 }
 
 pub(crate) fn encode_json(document: &RawDocument) -> Vec<u8> {
+    let mut out = String::new();
+    write_json_object(&mut out, json_root(document).iter());
+    out.into_bytes()
+}
+
+fn json_root(document: &RawDocument) -> Vec<(&str, Json<'_>)> {
     let mut root = vec![("version", Json::Text("1.0".into()))];
     let parameters = document
         .parameters
@@ -1387,17 +1565,15 @@ pub(crate) fn encode_json(document: &RawDocument) -> Vec<u8> {
     let datasets = document
         .datasets
         .iter()
-        .map(json_dataset)
+        .map(|dataset| Json::Object(json_dataset_fields(dataset)))
         .collect::<Vec<_>>();
     if !datasets.is_empty() {
         root.push(("Datasets", Json::Array(datasets)));
     }
-    let mut out = String::new();
-    write_json_value(&mut out, &Json::Object(java_order(root)));
-    out.into_bytes()
+    java_order(root)
 }
 
-fn json_dataset<'a>(dataset: &'a RawDataset) -> Json<'a> {
+fn json_dataset_fields(dataset: &RawDataset) -> Vec<(&str, Json<'_>)> {
     let columns = dataset
         .columns
         .iter()
@@ -1457,16 +1633,75 @@ fn json_dataset<'a>(dataset: &'a RawDataset) -> Json<'a> {
     {
         fields.push(("Rows", Json::Rows(dataset)));
     }
-    Json::Object(java_order(fields))
+    java_order(fields)
+}
+
+fn json_hashes(dataset: &RawDataset) -> Vec<usize> {
+    std::iter::once(java_hash("_RowType_"))
+        .chain(dataset.columns.iter().map(|(id, _)| java_hash(id)))
+        .collect()
+}
+
+fn sort_json_fields<T>(fields: &mut [(usize, T)], hashes: &[usize]) {
+    let mask = java_bucket_mask(fields.len());
+    // Break ties in insertion order without allocating sort scratch space.
+    fields.sort_unstable_by_key(|&(index, _)| (hashes[index] & mask, index));
+}
+
+// Field borrows expire after each visit. Retain the text until the row's
+// present count determines their bucket order.
+#[derive(Default)]
+struct JsonOutput {
+    parameters: RawDocument,
+    hashes: Vec<usize>,
+    columns: &'static [FieldSchema],
+    values: String,
+    fields: Vec<(usize, std::ops::Range<usize>)>,
+    index: usize,
+}
+
+impl JsonOutput {
+    fn begin_row(&mut self) {
+        self.values.clear();
+        self.fields.clear();
+        self.index = 0;
+        self.push(Some("N"));
+    }
+
+    fn push(&mut self, text: Option<&str>) {
+        if let Some(text) = text {
+            let start = self.values.len();
+            self.values.push_str(text);
+            self.fields.push((self.index, start..self.values.len()));
+        }
+        self.index += 1;
+    }
+
+    fn end_row(&mut self, out: &mut String) {
+        sort_json_fields(&mut self.fields, &self.hashes);
+        out.push('{');
+        for (i, (index, range)) in self.fields.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let id = if *index == 0 {
+                "_RowType_"
+            } else {
+                self.columns[index - 1].id
+            };
+            write_json_string(out, id);
+            out.push(':');
+            write_json_string(out, &self.values[range.clone()]);
+        }
+        out.push('}');
+    }
 }
 
 // The hash table capacity depends on the number of present cells, so
 // retain the field buffer but sort each row independently.
 fn write_json_rows<'a>(out: &mut String, dataset: &'a RawDataset) {
     out.push('[');
-    let hashes: Vec<_> = std::iter::once(java_hash("_RowType_"))
-        .chain(dataset.columns.iter().map(|(id, _)| java_hash(id)))
-        .collect();
+    let hashes = json_hashes(dataset);
     let mut fields = Vec::with_capacity(hashes.len());
     let mut first = true;
     let mut emit = |code: &'static str, values: Values<'a>, original: bool| {
@@ -1483,9 +1718,7 @@ fn write_json_rows<'a>(out: &mut String, dataset: &'a RawDataset) {
                 fields.push((index + 1, (id, Json::Text(text))));
             }
         }
-        let mask = java_bucket_mask(fields.len());
-        // Break ties in insertion order without allocating sort scratch space.
-        fields.sort_unstable_by_key(|&(index, _)| (hashes[index] & mask, index));
+        sort_json_fields(&mut fields, &hashes);
         write_json_object(out, fields.iter().map(|(_, field)| field));
         fields.clear();
     };
@@ -1525,12 +1758,36 @@ pub fn write_ssv<W: Write>(mut output: W, document: &RawDocument, xplatform: boo
 }
 
 pub(crate) fn encode_ssv(document: &RawDocument, xplatform: bool) -> Result<Vec<u8>> {
-    let mut out = String::new();
-    let record = |out: &mut String, text: &str| {
-        out.push_str(text);
+    let mut out = ssv_header(document, xplatform)?;
+    for (index, dataset) in document.datasets.iter().enumerate() {
+        ssv_dataset_header(&mut out, dataset)?;
+        for row in driver_rows(dataset) {
+            ssv_row(
+                &mut out,
+                dataset,
+                row_code(row.row_type),
+                row.values,
+                xplatform,
+                false,
+            )?;
+            if let Some(original) = row.original {
+                ssv_row(&mut out, dataset, "O", original, xplatform, true)?;
+            }
+        }
+        if !xplatform || index + 1 < document.datasets.len() {
+            out.push(RECORD);
+        }
+    }
+    if !xplatform && document.datasets.is_empty() {
         out.push(RECORD);
-    };
-    record(&mut out, "SSV:UTF-8");
+    }
+    Ok(out.into_bytes())
+}
+
+fn ssv_header(document: &RawDocument, xplatform: bool) -> Result<String> {
+    let mut out = String::new();
+    out.push_str("SSV:UTF-8");
+    out.push(RECORD);
     for (index, (id, value)) in document.parameters.iter().enumerate() {
         check_ssv(id)?;
         let data_type = &parameter_type(document, index);
@@ -1548,69 +1805,54 @@ pub(crate) fn encode_ssv(document: &RawDocument, xplatform: bool) -> Result<Vec<
                 xplatform,
             )?);
         }
-        record(&mut out, &text);
+        out.push_str(&text);
+        out.push(RECORD);
     }
-    for (index, dataset) in document.datasets.iter().enumerate() {
-        check_ssv(&dataset.id)?;
-        record(&mut out, &format!("Dataset:{}", dataset.id));
-        if !dataset.const_columns.is_empty() {
-            let mut fields = vec!["_Const_".to_owned()];
-            for (position, (id, wire, value)) in dataset.const_columns.iter().enumerate() {
-                check_ssv(id)?;
-                let data_type = wire.as_str();
-                let size = column_size(
-                    &dataset.const_column_sizes,
-                    position,
-                    ssv_default_size(data_type),
-                );
-                let mut field = format!("{id}:{}({size})", wire_type(data_type));
-                let cell = Cell::of(value);
-                if cell != Cell::Missing {
-                    // A constant has no null marker: null is an empty value.
-                    let text = const_text(data_type, cell).unwrap_or_default();
-                    check_ssv(&text)?;
-                    field.push('=');
-                    field.push_str(&text);
-                }
-                fields.push(field);
-            }
-            record(&mut out, &fields.join(&UNIT.to_string()));
-        }
-        if dataset.columns.is_empty() {
-            return Err(encode_error(format!(
-                "SSV dataset {:?} has no columns",
-                dataset.id
-            )));
-        }
-        out.push_str("_RowType_");
-        for (position, (id, wire)) in dataset.columns.iter().enumerate() {
+    Ok(out)
+}
+
+fn ssv_dataset_header(out: &mut String, dataset: &RawDataset) -> Result<()> {
+    check_ssv(&dataset.id)?;
+    write!(out, "Dataset:{}{RECORD}", dataset.id).unwrap();
+    if !dataset.const_columns.is_empty() {
+        let mut fields = vec!["_Const_".to_owned()];
+        for (position, (id, wire, value)) in dataset.const_columns.iter().enumerate() {
             check_ssv(id)?;
             let data_type = wire.as_str();
-            let size = column_size(&dataset.column_sizes, position, ssv_default_size(data_type));
-            write!(out, "{UNIT}{id}:{}({size})", wire_type(data_type)).unwrap();
-        }
-        out.push(RECORD);
-        for row in driver_rows(dataset) {
-            ssv_row(
-                &mut out,
-                dataset,
-                row_code(row.row_type),
-                row.values,
-                xplatform,
-                false,
-            )?;
-            if let Some(original) = row.original {
-                ssv_row(&mut out, dataset, "O", original, xplatform, true)?;
+            let size = column_size(
+                &dataset.const_column_sizes,
+                position,
+                ssv_default_size(data_type),
+            );
+            let mut field = format!("{id}:{}({size})", wire_type(data_type));
+            let cell = Cell::of(value);
+            if cell != Cell::Missing {
+                // A constant has no null marker: null is an empty value.
+                let text = const_text(data_type, cell).unwrap_or_default();
+                check_ssv(&text)?;
+                field.push('=');
+                field.push_str(&text);
             }
+            fields.push(field);
         }
-        if !xplatform || index + 1 < document.datasets.len() {
-            record(&mut out, "");
-        }
+        out.push_str(&fields.join(&UNIT.to_string()));
+        out.push(RECORD);
     }
-    if !xplatform && document.datasets.is_empty() {
-        record(&mut out, "");
+    if dataset.columns.is_empty() {
+        return Err(encode_error(format!(
+            "SSV dataset {:?} has no columns",
+            dataset.id
+        )));
     }
-    Ok(out.into_bytes())
+    out.push_str("_RowType_");
+    for (position, (id, wire)) in dataset.columns.iter().enumerate() {
+        check_ssv(id)?;
+        let data_type = wire.as_str();
+        let size = column_size(&dataset.column_sizes, position, ssv_default_size(data_type));
+        write!(out, "{UNIT}{id}:{}({size})", wire_type(data_type)).unwrap();
+    }
+    out.push(RECORD);
+    Ok(())
 }
 
 fn ssv_row(
@@ -1701,6 +1943,11 @@ impl BinaryOut {
         Ok(())
     }
 
+    fn blob(&mut self, bytes: &[u8]) -> Result<()> {
+        self.u16(26);
+        self.bytes(bytes)
+    }
+
     fn short_string(&mut self, text: &str) -> Result<()> {
         if text.len() > 0x7fff {
             return Err(encode_error(
@@ -1728,6 +1975,14 @@ pub fn write_binary<W: Write>(mut output: W, document: &RawDocument) -> Result<(
 }
 
 pub(crate) fn encode_binary(document: &RawDocument) -> Result<Vec<u8>> {
+    let mut out = binary_header(document)?;
+    for dataset in &document.datasets {
+        write_binary_dataset(&mut out, dataset)?;
+    }
+    Ok(out.0)
+}
+
+fn binary_header(document: &RawDocument) -> Result<BinaryOut> {
     let mut out = BinaryOut(Vec::new());
     // The drivers write the variable block only when there are variables.
     if !document.parameters.is_empty() {
@@ -1746,10 +2001,7 @@ pub(crate) fn encode_binary(document: &RawDocument) -> Result<Vec<u8>> {
         out.u16(BINARY_VERSION);
         out.block(block)?;
     }
-    for dataset in &document.datasets {
-        write_binary_dataset(&mut out, dataset)?;
-    }
-    Ok(out.0)
+    Ok(out)
 }
 
 /// A null of a primitive Java type is written as that type's zero.
@@ -1764,6 +2016,26 @@ fn primitive_null_as_zero<'a>(data_type: &str, cell: Cell<'a>) -> Cell<'a> {
 }
 
 fn write_binary_dataset(out: &mut BinaryOut, dataset: &RawDataset) -> Result<()> {
+    let mut body = binary_dataset_header(out, dataset)?;
+    for row in driver_rows(dataset) {
+        body.0.clear();
+        body.u16(match row.row_type {
+            RowType::Insert => 2,
+            RowType::Update => 4,
+            RowType::Delete => 8,
+            _ => 1,
+        });
+        binary_cells(&mut body, dataset, row.values)?;
+        if let Some(original) = row.original {
+            binary_cells(&mut body, dataset, original)?;
+        }
+        out.bytes(&body.0)?;
+    }
+    out.u32(0);
+    Ok(())
+}
+
+fn binary_dataset_header(out: &mut BinaryOut, dataset: &RawDataset) -> Result<BinaryOut> {
     let mut header = BinaryOut(Vec::new());
     header.short_string(&dataset.id)?;
     let mut constants = BinaryOut(Vec::new());
@@ -1816,23 +2088,7 @@ fn write_binary_dataset(out: &mut BinaryOut, dataset: &RawDataset) -> Result<()>
     out.u16(DATASET_MARK);
     out.u16(BINARY_VERSION);
     out.bytes(&header.0)?;
-    let mut body = header;
-    for row in driver_rows(dataset) {
-        body.0.clear();
-        body.u16(match row.row_type {
-            RowType::Insert => 2,
-            RowType::Update => 4,
-            RowType::Delete => 8,
-            _ => 1,
-        });
-        binary_cells(&mut body, dataset, row.values)?;
-        if let Some(original) = row.original {
-            binary_cells(&mut body, dataset, original)?;
-        }
-        out.bytes(&body.0)?;
-    }
-    out.u32(0);
-    Ok(())
+    Ok(header)
 }
 
 fn binary_cells(out: &mut BinaryOut, dataset: &RawDataset, values: Values<'_>) -> Result<()> {
@@ -1842,8 +2098,7 @@ fn binary_cells(out: &mut BinaryOut, dataset: &RawDataset, values: Values<'_>) -
     );
     for (_, data_type, value) in values.cells(dataset) {
         if let ("BLOB", RawValue::Bytes(bytes)) = (data_type, value) {
-            out.u16(26);
-            out.bytes(bytes)?;
+            out.blob(bytes)?;
         } else {
             binary_value(out, data_type, &Cell::of(value).encoded(data_type))?;
         }
@@ -1910,8 +2165,7 @@ fn binary_value(out: &mut BinaryOut, data_type: &str, cell: &Cell) -> Result<()>
             let bytes = STANDARD
                 .decode(lexical)
                 .map_err(|_| encode_error("invalid base64 BLOB value"))?;
-            out.u16(26);
-            out.bytes(&bytes)
+            out.blob(&bytes)
         }
         "NULL" => {
             out.u16(0);

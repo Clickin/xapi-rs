@@ -494,12 +494,9 @@ where
     T: XapiRoot,
     W: std::io::Write,
 {
-    if matches!(format, Format::XPlatformXml4000 | Format::NexacroXml4000) {
-        let mut writer = writer;
-        writer.write_all(&to_vec(value, format)?)?;
-        return Ok(());
-    }
-    dynamic::encode(writer, &value.encode_raw()?, format)
+    let mut writer = writer;
+    writer.write_all(&to_vec(value, format)?)?;
+    Ok(())
 }
 
 pub fn to_vec<T: XapiRoot>(value: &T, format: Format) -> Result<Vec<u8>> {
@@ -509,13 +506,7 @@ pub fn to_vec<T: XapiRoot>(value: &T, format: Format) -> Result<Vec<u8>> {
             driver::encode_xml_into(&mut output, value, format == Format::XPlatformXml4000)?;
             Ok(output.into_bytes())
         }
-        Format::NexacroJson10 => Ok(driver::encode_json(&value.encode_raw()?)),
-        Format::XPlatformSsv | Format::NexacroSsv => {
-            driver::encode_ssv(&value.encode_raw()?, format == Format::XPlatformSsv)
-        }
-        Format::NexacroBinary5000 | Format::XPlatformBinary5000 => {
-            driver::encode_binary(&value.encode_raw()?)
-        }
+        _ => driver::encode_typed(value, format),
     }
 }
 
@@ -1433,6 +1424,203 @@ mod tests {
             let encoded = String::from_utf8(to_vec(&value, format).unwrap()).unwrap();
             assert_eq!(encoded, expected, "{format:?}");
         }
+    }
+
+    fn assert_typed_encoding(value: &impl XapiRoot) {
+        for format in [
+            Format::NexacroSsv,
+            Format::XPlatformSsv,
+            Format::NexacroBinary5000,
+            Format::XPlatformBinary5000,
+            Format::NexacroJson10,
+        ] {
+            let error = |e: Error| format!("{e:?} / {e}");
+            let expected = value
+                .encode_raw()
+                .and_then(|doc| match format {
+                    Format::NexacroSsv | Format::XPlatformSsv => {
+                        driver::encode_ssv(&doc, format == Format::XPlatformSsv)
+                    }
+                    Format::NexacroJson10 => Ok(driver::encode_json(&doc)),
+                    _ => driver::encode_binary(&doc),
+                })
+                .map_err(error);
+            assert_eq!(to_vec(value, format).map_err(error), expected, "{format:?}");
+            let codec = Codec::builder().format(format).build().unwrap();
+            for use_codec in [false, true] {
+                let mut out = Vec::new();
+                let result = if use_codec {
+                    codec.encode(&mut out, value)
+                } else {
+                    to_writer(&mut out, value, format)
+                };
+                if result.is_err() {
+                    assert!(out.is_empty());
+                }
+                assert_eq!(result.map(|_| out).map_err(error), expected, "{format:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn typed_rows_match_raw_across_json_bucket_sizes() {
+        #[derive(XapiRow)]
+        struct Scalars {
+            #[xapi(col = "text", wire = "STRING", size = 70000)]
+            text: Presence<String>,
+            #[xapi(col = "i", wire = "INT")]
+            i: i32,
+            #[xapi(col = "l", wire = "LONG")]
+            l: i64,
+            #[xapi(col = "f", wire = "FLOAT")]
+            f: f32,
+            #[xapi(col = "d", wire = "DOUBLE")]
+            d: f64,
+            #[xapi(col = "dec", wire = "DECIMAL", size = 5)]
+            dec: Decimal,
+            #[xapi(col = "big", wire = "BIGDECIMAL")]
+            big: BigDecimal,
+            #[xapi(col = "date", wire = "DATE")]
+            date: XapiDate,
+            #[xapi(col = "time", wire = "TIME")]
+            time: Time,
+            #[xapi(col = "dt", wire = "DATETIME")]
+            dt: DateTime,
+            #[xapi(col = "flag", wire = "BOOLEAN")]
+            flag: Presence<bool>,
+            #[xapi(col = "blob", wire = "BLOB")]
+            blob: Option<Blob>,
+        }
+        #[derive(XapiRoot)]
+        struct Data {
+            #[xapi(param = "code", wire = "INT")]
+            code: i32,
+            #[xapi(dataset = "empty")]
+            empty: Vec<UserRow>,
+            #[xapi(dataset = "data")]
+            data: Vec<Scalars>,
+            #[xapi(dataset = "tail")]
+            tail: Vec<UserRow>,
+        }
+        let row = |text, flag, blob| Scalars {
+            text,
+            i: -3,
+            l: i64::MAX,
+            f: 1.25,
+            d: -0.0,
+            dec: Decimal::new("1.20").unwrap(),
+            big: Decimal::new("-1234567890123.45").unwrap(),
+            date: XapiDate::new("20240229").unwrap(),
+            time: Time::new("123456").unwrap(),
+            dt: DateTime::new("20240229123456789").unwrap(),
+            flag,
+            blob,
+        };
+        use Presence::{Missing, Null, Value};
+        assert_typed_encoding(&Data {
+            code: 7,
+            empty: vec![],
+            data: vec![
+                row(
+                    Value("한글/\"".into()),
+                    Value(true),
+                    Some(Blob::new(vec![255; 32768])),
+                ),
+                row(Missing, Missing, None),
+                row(Null, Null, Some(Blob::new(vec![]))),
+                row(Value(String::new()), Value(false), None),
+            ],
+            tail: vec![UserRow {
+                id: 1,
+                name: "Ada".into(),
+            }],
+        });
+        assert_typed_encoding(&BlobParameterResponse {
+            payload: vec![255, 0],
+        });
+    }
+
+    #[test]
+    fn typed_encoding_matches_raw_for_no_columns_and_fallbacks() {
+        #[derive(XapiRow)]
+        struct Empty {}
+        #[derive(XapiRoot)]
+        struct EmptyData {
+            #[xapi(dataset = "empty")]
+            rows: Vec<Empty>,
+        }
+        assert_typed_encoding(&EmptyData {
+            rows: vec![Empty {}],
+        });
+        let tracked = TrackedResponse {
+            users: vec![Tracked {
+                row_type: RowType::Update,
+                current: UserRow {
+                    id: 1,
+                    name: "new".into(),
+                },
+                original: Some(Box::new(UserRow {
+                    id: 1,
+                    name: "old".into(),
+                })),
+            }],
+        };
+        assert_typed_encoding(&tracked);
+        let mut duplicate = tracked.encode_raw().unwrap();
+        let dataset = &mut duplicate.datasets[0];
+        dataset.columns.push(("name".into(), WireType::String));
+        dataset.rows[0].values.push(("name".into(), RawValue::Null));
+        dataset.rows[0]
+            .original
+            .as_mut()
+            .unwrap()
+            .push(("name".into(), RawValue::Missing));
+        assert_typed_encoding(&duplicate);
+        assert_typed_encoding(&ConstResponse { users: vec![] });
+    }
+
+    #[test]
+    fn typed_encoding_preserves_conversion_error_precedence() {
+        struct Invalid;
+        impl XapiScalar for Invalid {
+            fn decode_lexical(
+                _: LexicalValue<'_>,
+                _: WireType,
+            ) -> std::result::Result<Self, DecodeError> {
+                unreachable!()
+            }
+            fn encode_lexical(&self, _: WireType) -> std::result::Result<String, EncodeError> {
+                Err(EncodeError::InvalidScalar("conversion".into()))
+            }
+        }
+        #[derive(XapiRow)]
+        struct BadRow {
+            #[xapi(col = "number", wire = "INT")]
+            number: String,
+            #[xapi(col = "text", wire = "STRING")]
+            text: String,
+            #[xapi(col = "invalid", wire = "STRING")]
+            invalid: Option<Invalid>,
+        }
+        #[derive(XapiRoot)]
+        struct BadData {
+            #[xapi(dataset = "bad")]
+            rows: Vec<BadRow>,
+        }
+        let mut value = BadData {
+            rows: vec![BadRow {
+                number: String::new(),
+                text: "a\x1fb\x1e".into(),
+                invalid: None,
+            }],
+        };
+        assert_typed_encoding(&value);
+        value.rows.push(BadRow {
+            number: "1".into(),
+            text: String::new(),
+            invalid: Some(Invalid),
+        });
+        assert_typed_encoding(&value);
     }
 
     #[test]
